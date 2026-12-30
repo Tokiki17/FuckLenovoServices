@@ -505,40 +505,29 @@ using FnDllStop      = int32_t(__cdecl*)();
 
 ## 5. Initialization and Reverse-Order Teardown Sequence for `ThinkBookDispatcher.exe`
 
-Observed vendor sequence (`ServiceMain` `0x1400876B0..0x14008845D`, `0x1400329A0`, shutdown `0x140085290..0x140085DE4`, `0x140034CA0`, `0x14001D8A0`) adapted into a clean, leak-free lifecycle:
+Observed vendor sequence (`ServiceMain` `0x1400876B0..0x14008845D`, `0x1400329A0`, shutdown `0x140085290..0x140085DE4`, `0x140034CA0`, `0x14001D8A0`) adapted into the `active` event-driven, leak-free lifecycle in `src/service/service_main.cpp`:
 
 ### 5.1 Initialization Order
 
-1. **Load configuration and policies** (`0x14007C470`): read `Policy_DynamicPLx`, `Policy_PowerBucket`, `Policy_CPPC`, `Policy_CFQC`, `Policy_CFQC1` and OS build number.
-2. **Optional power-mode helper (`LenovoFouceUI.dll`)** (`0x14001DB70`): on Windows build `>= 26100`, verify signature / load `LenovoFouceUI.dll` and resolve only `PowerSetUserConfigPowerMode`, `PowerSetUserConfigACPowerMode`, and `PowerSetUserConfigDCPowerMode` (or call `POWRPROF.dll!PowerSetUserConfigured{AC,DC}PowerMode` directly). Do not rely on `EnableUIAutomationFocusChange`.
-3. **Register Windows power notifications** (`0x140087AF6..0x140087E7C`): `GetSystemPowerStatus`, `RegisterPowerSettingNotification`, and `PowerRegisterForEffectivePowerModeNotifications`.
-4. **Register `LenovoIPF.dll` callback BEFORE connecting** (`0x1400329C5`):
-   - Call `setCallBackFuntion(OnIpfEvent)` (must precede `InitialConnection*`).
-   - Run `InitialConnection()` (or `InitialConnection_Win32("ThinkBookDisp")` if a distinct app name is desired). Run from an elevated context because endpoint `"pipe://ipfsrv.elevated"` enforces SID/DACL access control in `ipfsrv.dll`.
-   - Call `GetDefaultPLX(baselinePL)` to capture baseline PL1/PL2/PL4 before any writes.
-   - Verify `CheckConnection() == 0`.
-5. **Initialize PDH query** (`0x140037075`, `0x1400578B0`): call `PdhOpenQueryW`, add required English counters via `PdhAddEnglishCounterW` (CPU utility, frequency, performance; GPU engine utilization), and prime the first sample.
-6. **Optional `Lenovo.Event.dll` ETW consumer** (only if enabling PresentMon FPS tracking; disabled in vendor shipping build):
-   - Call `setEventCB(OnEventData, ctx)` first.
-   - Run `dllmainstart()` on a dedicated worker thread (it blocks inside the consumer loop). Note the `0x180058518` trigger caveat above.
-7. **Start worker threads** (`0x140032CA8..0x140032DE2`, `0x140087F3A`):
-   - `MLScenarioWorkerThread` (stop-event-aware wait matching `intervalMs`, boot delay reset after tick 1).
-   - `IPFProcess_Func` (event-driven OEM variable sender and telemetry reader).
-   - `CreateProcMonitor` replacement (stop-event-aware 30 s wait swapping the double-buffered map under CS).
-   - Optional foreground focus watcher (direct UI Automation on a dedicated MTA thread or `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, ...)`).
-8. **Create IPC named pipe server** (`0x14008845D`).
+1. **Load configuration and CPU topology** (`LoadPolicyConfigReadOnly` across `Parameters` / `Performance` / `Performance\PowerSlider`, `DetectHybridCpuTopology`, `GetSystemPowerStatus`).
+2. **Initialize resident `CertValidator` and Windows power notifications** (`Lenovo.CertificateValidation.Native.dll`, `RegisterPowerSettingNotification`, `PowerRegisterSuspendResumeNotification`).
+3. **Start `IpfPdhEngine`** (callback registered **before** connecting):
+   - Call `setCallBackFuntion(OnIpfEvent)` before `InitialConnection()`.
+   - Run `InitialConnection()` from elevated `SYSTEM` context (`"pipe://ipfsrv.elevated"` enforces SID/DACL access control in `ipfsrv.dll`).
+   - Capture one-time `GetDefaultPLX(baselinePL)` baseline and verify `CheckConnection() == 0`.
+   - Launch event-driven `IpfProcessThread` (`INFINITE` wait for dirty OEM variable sends). `PdhOpenQueryW`, 13-counter `MLScenarioWorkerThread` polling, background ESIF telemetry polling, and the `Lenovo.Event.dll` ETW consumer are `retired`.
+4. **Start `MinifilterEngine`**: connect `\LnvMiniFilterDriverPort` with overlapped I/O listener and compact 136-byte copy-by-value consumer queue. The 30 s `CreateProcMonitor` timer thread is `retired`.
+5. **Start `PowerDytcIts`**: on build `>= 26100`, validate and load `LenovoFouceUI.dll` (`PowerSetUserConfig*` exports only; `powrprof.dll` as `fallback`); launch `EcoWorkerThread` and `AsyncSetModeWatchThread`; launch `OobeWatchThread` only if `DefaultAccountAction` indicates OOBE is currently active.
+6. **Start `WmiBridge`, `PipeRpcServers`, and `DesLauncher`**: subscribe `ROOT\WMI` async event sinks, start `576a0c` MS-RPC (`RpcServerRegisterAuthInfoW` before listening), `041978ea` primary pipe, and optional `77320edf` `AiPerfSvc` pipe, then launch `ThinkBookDES.exe` (`CREATE_SUSPENDED` -> `RegisterCompanionLaunch` -> `ResumeThread`) with bidirectional `RegisterWaitForSingleObject` supervision.
 
 ### 5.2 Reverse-Order Teardown Sequence
 
-Unlike `LNVDispatcherService.exe` (which calls `TerminateThread` on workers at `0x140034CDC` and `0x140085A65..0x140085D64` and skips `dllstop`), perform graceful reverse-order teardown:
+Unlike `LNVDispatcherService.exe` (which calls `TerminateThread` on workers at `0x140034CDC` and `0x140085A65..0x140085D64`), perform graceful reverse-order teardown:
 
-1. **Close IPC named pipe server**: disconnect clients, cancel pending I/O, join pipe thread.
-2. **Stop worker threads**: signal stop events for `CreateProcMonitor`, `IPFProcess_Func`, `MLScenarioWorkerThread`, and foreground focus watcher; join each with timeout and close thread/event handles.
-3. **Stop `Lenovo.Event.dll`** (if started): call `dllstop()` from another thread, then join the thread running `dllmainstart()`.
-4. **Close PDH query** (`0x1400578E0..0x140057930`): remove counters and call `PdhCloseQuery`.
-5. **Restore and disconnect `LenovoIPF.dll`**:
-   - If PL1/PL2/PL4 were modified, call `RestoreDefaultPLX()` (restores cached PL1/2/4, disables limits, unregisters events `0x2710` and `0xAE`).
-   - Call `DisConnection()` (disconnects ESIF session, resets globals, unloads `ipfcore.dll`).
-   - Clear callback (`setCallBackFuntion(nullptr)`) and `FreeLibrary(hLenovoIPF)`.
-6. **Unregister Windows power notifications**.
-7. **Unload `LenovoFouceUI.dll`** (`0x14001D8A0`): `FreeLibrary(hFouceUI)`, then delete worker critical sections.
+1. **Stop `DesLauncher`**: unregister the process wait handle outside `mutex_` (`INVALID_HANDLE_VALUE`), send opcode `0x0001`, wait for `ThinkBookDES.exe` exit, and clear companion launch state.
+2. **Stop `PipeRpcServers`**: signal stop event, cancel pending overlapped pipe I/O (`CancelIoEx` + `GetOverlappedResult(..., TRUE)`), join pipe threads, and unregister the RPC interface/endpoints.
+3. **Stop `WmiBridge`**: signal stop event, join thread (cancels active sinks via `CancelAsyncCall`).
+4. **Stop `PowerDytcIts`**: signal stop event, join worker threads, close `\\.\EnergyDrv`, and `FreeLibrary` `LenovoFouceUI.dll` / `powrprof.dll`.
+5. **Stop `MinifilterEngine`**: signal stop event, cancel and drain overlapped `FilterGetMessage`, and join listener and consumer threads.
+6. **Stop `IpfPdhEngine`**: signal stop event, join `IpfProcessThread`, call `RestoreDefaultPLX()` if PL1/PL2/PL4 were modified, call `DisConnection()`, clear callback (`setCallBackFuntion(nullptr)`), and `FreeLibrary(hLenovoIPF)`.
+7. **Unregister Windows power notifications and shut down resident `CertValidator`**.

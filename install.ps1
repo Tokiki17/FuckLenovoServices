@@ -345,7 +345,19 @@ try {
             Copy-Item -Path $srcFile -Destination (Join-Path $deployDir $fname) -Force
         }
     }
-    foreach ($retiredFile in @("Lenovo.Event.dll", "LnvEvtProvider.dll", "WinMSRIO.dll", "PCConfig.xml", "Performance.xml", "ThirdPartyNotices.txt")) {
+    $retiredDeployFiles = @(
+        "Lenovo.Event.dll",
+        "LnvEvtProvider.dll",
+        "WinMSRIO.dll",
+        "LenovoCamera.dll",
+        "LNV_DES.exe",
+        "LNVDispatcherService.exe",
+        "LNVDispatcherService.phase1.exe",
+        "PCConfig.xml",
+        "Performance.xml",
+        "ThirdPartyNotices.txt"
+    )
+    foreach ($retiredFile in $retiredDeployFiles) {
         $retiredPath = Join-Path $deployDir $retiredFile
         if (Test-Path $retiredPath) {
             Remove-Item -Path $retiredPath -Force -ErrorAction SilentlyContinue

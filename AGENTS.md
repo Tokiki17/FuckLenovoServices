@@ -16,7 +16,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build_phase2.ps1
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build_tools.ps1
 
 # Full release build, Windows PowerShell 5.1 syntax check, proprietary-file exclusion check, and zip archive
-pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version v1.0.0
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version v1.1.0
 ```
 
 Non-obvious CLI and CI traps:

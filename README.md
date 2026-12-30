@@ -84,10 +84,10 @@ Clean-room C++20 replacement for Lenovo `LenovoProcessManagement` (`LNVDispatche
 
 ```powershell
 # 一键编译双端服务、伴侣程序、诊断工具，运行 PS 5.1 语法检查并打包 Release zip
-pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version v1.0.0
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version v1.1.0
 ```
 
-所有 C++20 源码均在 `/nologo /std:c++20 /EHsc /O2 /W4 /WX` 下零警告通过编译，全部内核/注册表/COM/PDH/模块/RPC 句柄使用严格 RAII 封装，代码中零 `0x1FFFFF` 全权限打开、零 `TerminateThread`、零 `SetWindowsHookEx`、零 `taskkill`。
+所有 C++20 源码均在 `/nologo /std:c++20 /EHsc /O2 /GL /Gy /Gw /W4 /WX` 与 `/LTCG /OPT:REF /OPT:ICF` 下零警告通过编译，全部内核/注册表/COM/模块/RPC/线程池等待句柄使用严格 RAII 封装，代码中零 `0x1FFFFF` 全权限打开、零 `TerminateThread`、零 `SetWindowsHookEx`、零 `taskkill`。
 
 ### 架构规范与开发索引
 
@@ -126,10 +126,10 @@ These documents live in the source repository and are not included in end-user R
 
 - [AGENTS.md](AGENTS.md): Build, self-test, and packaging commands, hard invariants, and read-time routing for hidden constraints.
 - [specs/spec-msrio.md](specs/spec-msrio.md): `LnvMSRIO.sys` minifilter port, message structs, ring queue, and `WinMSRIO.dll` (`retired`) ABI spec.
-- [specs/spec-ipf-focus.md](specs/spec-ipf-focus.md): `LenovoIPF.dll`, 13 English PDH counters, `LenovoFouceUI.dll`, and `Lenovo.Event.dll` (`retired`) ABI spec.
-- [specs/spec-ipc-des.md](specs/spec-ipc-des.md): Dual named pipes, `576a0c` MS-RPC IDL/ACLs, resident cert validation, and companion launch handshake.
-- [specs/spec-power-policy.md](specs/spec-power-policy.md): `HandlerEx` opcodes, power notifications, `ROOT\WMI`, `\\.\EnergyDrv` DYTC, `Policy_*` bitmasks, `!*.exe` rules, and CPU topology.
-- [specs/spec-lnvdes.md](specs/spec-lnvdes.md): `LNV_DES.exe` reverse-engineered ABI and clean-room `ThinkBookDES.exe` design (IGCL OPST/DPST and Raw Input).
+- [specs/spec-ipf-focus.md](specs/spec-ipf-focus.md): `LenovoIPF.dll` ESIF event broadcast, `LenovoFouceUI.dll`, and `retired` PDH polling / `CreateProcMonitor` / `Lenovo.Event.dll` ABI spec.
+- [specs/spec-ipc-des.md](specs/spec-ipc-des.md): Dual named pipes, `576a0c` MS-RPC IDL/ACLs, resident cert validation, and bidirectional event-driven companion supervision spec.
+- [specs/spec-power-policy.md](specs/spec-power-policy.md): `HandlerEx` opcodes, power notifications, `ROOT\WMI`, `\\.\EnergyDrv` DYTC, cross-model registry fallback, `Policy_*` bitmasks, `!*.exe` rules, and CPU topology.
+- [specs/spec-lnvdes.md](specs/spec-lnvdes.md): `LNV_DES.exe` reverse-engineered ABI and clean-room `ThinkBookDES.exe` design (multi-subkey fallback, IGCL OPST/DPST, and zero-polling foreground tracking; Raw Input `retired`).
 
 ### License
 [MIT License](LICENSE)
