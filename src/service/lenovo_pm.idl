@@ -1,0 +1,17 @@
+[
+    uuid(0F46C286-CFDD-3613-9073-3C5AFC63A20F),
+    version(1.0)
+]
+interface LenovoProcessManager
+{
+    long SendWin32Message(
+        [in] handle_t hBinding,
+        [in] unsigned long flag,
+        [in] unsigned long size,
+        [in, size_is(size)] const unsigned char* data
+    );
+
+    long SetLNVDESActive(
+        [in] handle_t hBinding
+    );
+}

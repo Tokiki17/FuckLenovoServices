@@ -1,0 +1,33 @@
+# Local backups, logs, build outputs, and release archives
+backups/
+logs/
+build/
+dist/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.reg
+*.zip
+*.log
+
+# Never commit proprietary Lenovo binaries or package data
+LNVDispatcherService*.exe
+LNV_DES.exe
+Lenovo*.dll
+WinMSRIO.dll
+LnvEvtProvider.dll
+LnvMSRIO.sys
+PCConfig.xml
+Performance.xml
+ThirdPartyNotices.txt
+tools/*.exe
+
+# Local machine-specific Phase 0/1 investigation & patch scripts
+scripts/backup_and_rollback.ps1
+scripts/build_phase1_patch.py
+scripts/deploy_and_verify_phase1.ps1
+scripts/deploy_and_verify_phase2_phase3.ps1
+scripts/rollback_to_original.ps1
+scripts/run_phase0_and_phase1.ps1
