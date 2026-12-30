@@ -80,9 +80,11 @@ try {
     })
     foreach ($c in $companions) {
         Write-Host "      结束伴侣进程 PID=$($c.ProcessId) Name=$($c.Name)"
-        Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue
+        $pObj = Stop-Process -Id $c.ProcessId -Force -PassThru -ErrorAction SilentlyContinue
+        if ($pObj) {
+            try { [void]$pObj.WaitForExit(3000) } catch { }
+        }
     }
-    if ($companions.Count -gt 0) { Start-Sleep -Seconds 1 }
 
     Write-Host "[2/4] 恢复原厂服务路径与启动类型..."
     if ($RestoreRegistry -and (Test-Path $regBackupFile)) {

@@ -24,9 +24,9 @@ $cppFiles = @(
     'service_main.cpp'
 )
 
-$cxxFlags = '/nologo /std:c++20 /EHsc /O2 /W4 /WX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX'
-$cFlags   = '/nologo /TC /W3 /O2 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX'
-$libs     = 'advapi32.lib kernel32.lib user32.lib rpcrt4.lib fltlib.lib powrprof.lib pdh.lib wbemuuid.lib ole32.lib oleaut32.lib wtsapi32.lib userenv.lib bcrypt.lib crypt32.lib wintrust.lib setupapi.lib cfgmgr32.lib ntdll.lib'
+$cxxFlags = '/nologo /std:c++20 /EHsc /O2 /GL /Gy /Gw /W4 /WX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX'
+$cFlags   = '/nologo /TC /W3 /O2 /Gy /Gw /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX'
+$libs     = 'advapi32.lib kernel32.lib user32.lib rpcrt4.lib fltlib.lib powrprof.lib wbemuuid.lib ole32.lib oleaut32.lib wtsapi32.lib userenv.lib bcrypt.lib crypt32.lib wintrust.lib ntdll.lib'
 
 $batPath = Join-Path $objDir 'build_cmd.bat'
 $lines = [System.Collections.Generic.List[string]]::new()
@@ -48,7 +48,7 @@ foreach ($f in $cppFiles) {
 
 $exeOut = Join-Path $outDir 'ThinkBookDispatcher.exe'
 $objsJoined = $objList -join ' '
-$lines.Add("link.exe /nologo /OUT:`"$exeOut`" $objsJoined $libs || exit /b 1")
+$lines.Add("link.exe /nologo /LTCG /OPT:REF /OPT:ICF /OUT:`"$exeOut`" $objsJoined $libs || exit /b 1")
 
 Set-Content -Path $batPath -Value $lines -Encoding ASCII
 

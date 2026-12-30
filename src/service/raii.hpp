@@ -1,7 +1,6 @@
 #pragma once
 
 #include <windows.h>
-#include <pdh.h>
 #include <rpc.h>
 #include <winternl.h>
 #include <powrprof.h>
@@ -77,8 +76,8 @@ struct DestroyEnvBlockDeleter {
     void operator()(LPVOID p) const noexcept { ::DestroyEnvironmentBlock(p); }
 };
 
-struct PdhCloseQueryDeleter {
-    void operator()(PDH_HQUERY q) const noexcept { ::PdhCloseQuery(q); }
+struct UnregisterWaitDeleter {
+    void operator()(HANDLE h) const noexcept { ::UnregisterWaitEx(h, INVALID_HANDLE_VALUE); }
 };
 
 struct UnregisterPowerNotifyDeleter {
@@ -114,7 +113,7 @@ using UniqueRegKey         = UniqueResource<HKEY, RegCloseKeyDeleter, nullptr>;
 using UniqueModule         = UniqueResource<HMODULE, FreeLibraryDeleter, nullptr>;
 using UniqueLocalMem       = UniqueResource<HLOCAL, LocalFreeDeleter, nullptr>;
 using UniqueEnvBlock       = UniqueResource<LPVOID, DestroyEnvBlockDeleter, nullptr>;
-using UniquePdhQuery       = UniqueResource<PDH_HQUERY, PdhCloseQueryDeleter, nullptr>;
+using UniqueWaitHandle     = UniqueResource<HANDLE, UnregisterWaitDeleter, nullptr>;
 using UniquePowerNotify    = UniqueResource<HPOWERNOTIFY, UnregisterPowerNotifyDeleter, nullptr>;
 using UniqueSuspendNotify  = UniqueResource<HPOWERNOTIFY, UnregisterSuspendNotifyDeleter, nullptr>;
 using UniqueScHandle       = UniqueResource<SC_HANDLE, CloseScHandleDeleter, nullptr>;

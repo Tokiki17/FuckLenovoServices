@@ -14,8 +14,14 @@ namespace des {
 inline constexpr wchar_t kMutexName[] = L"LenovoPPM.Mutex_123edc";
 inline constexpr wchar_t kParentExeName[] = L"ThinkBookDispatcher.exe";
 inline constexpr wchar_t kServiceName[] = L"LenovoProcessManagement";
+inline constexpr wchar_t kSvcRootRegPath[] =
+    L"SYSTEM\\CurrentControlSet\\Services\\LenovoProcessManagement";
 inline constexpr wchar_t kParamsRegPath[] =
     L"SYSTEM\\CurrentControlSet\\Services\\LenovoProcessManagement\\Parameters";
+inline constexpr wchar_t kPerfRegPath[] =
+    L"SYSTEM\\CurrentControlSet\\Services\\LenovoProcessManagement\\Performance";
+inline constexpr wchar_t kPowerSliderRegPath[] =
+    L"SYSTEM\\CurrentControlSet\\Services\\LenovoProcessManagement\\Performance\\PowerSlider";
 inline constexpr wchar_t kPipeName[] = L"\\\\.\\Pipe\\Lenovo.Dispatcher.EndPoint_041978ea";
 inline constexpr wchar_t kRpcProtSeq[] = L"ncacn_np";
 inline constexpr wchar_t kRpcEndpoint[] = L"\\pipe\\Lenovo.ProcessManager.EndPoint_576a0c";
@@ -300,6 +306,40 @@ private:
     HMODULE module_ = nullptr;
 };
 
+class UniqueWaitHandle {
+public:
+    UniqueWaitHandle() noexcept = default;
+    explicit UniqueWaitHandle(HANDLE waitHandle) noexcept : wait_handle_(waitHandle) {}
+    ~UniqueWaitHandle() noexcept { reset(); }
+
+    UniqueWaitHandle(const UniqueWaitHandle&) = delete;
+    UniqueWaitHandle& operator=(const UniqueWaitHandle&) = delete;
+
+    UniqueWaitHandle(UniqueWaitHandle&& other) noexcept : wait_handle_(other.wait_handle_) {
+        other.wait_handle_ = nullptr;
+    }
+    UniqueWaitHandle& operator=(UniqueWaitHandle&& other) noexcept {
+        if (this != &other) {
+            reset(other.wait_handle_);
+            other.wait_handle_ = nullptr;
+        }
+        return *this;
+    }
+
+    HANDLE get() const noexcept { return wait_handle_; }
+    explicit operator bool() const noexcept { return wait_handle_ != nullptr; }
+
+    void reset(HANDLE next = nullptr) noexcept {
+        if (wait_handle_ != nullptr) {
+            UnregisterWaitEx(wait_handle_, INVALID_HANDLE_VALUE);
+        }
+        wait_handle_ = next;
+    }
+
+private:
+    HANDLE wait_handle_ = nullptr;
+};
+
 class UniqueWinEventHook {
 public:
     UniqueWinEventHook() noexcept = default;
@@ -528,15 +568,25 @@ inline bool QueryProcessParentPid(HANDLE process, std::uint32_t& outParentPid) n
 }
 
 inline bool VerifyParentIsThinkBookDispatcher(std::wstring* outParentPath = nullptr,
-                                              std::wstring* outExpectedPath = nullptr) {
+                                              std::wstring* outExpectedPath = nullptr,
+                                              UniqueNullHandle* outParentSyncHandle = nullptr) {
+    if (outParentSyncHandle) {
+        outParentSyncHandle->reset();
+    }
     std::uint32_t parentPid = 0;
     if (!QueryProcessParentPid(GetCurrentProcess(), parentPid) || parentPid == 0) {
         return false;
     }
 
-    UniqueNullHandle parent(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parentPid));
+    bool hasSync = true;
+    UniqueNullHandle parent(
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, parentPid));
     if (!parent) {
-        return false;
+        hasSync = false;
+        parent.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parentPid));
+        if (!parent) {
+            return false;
+        }
     }
 
     const std::wstring parentPath = QueryProcessImagePath(parent.get());
@@ -558,7 +608,11 @@ inline bool VerifyParentIsThinkBookDispatcher(std::wstring* outParentPath = null
         *outExpectedPath = expectedPath;
     }
 
-    return _wcsicmp(parentPath.c_str(), expectedPath.c_str()) == 0;
+    const bool matched = (_wcsicmp(parentPath.c_str(), expectedPath.c_str()) == 0);
+    if (matched && outParentSyncHandle && hasSync) {
+        *outParentSyncHandle = std::move(parent);
+    }
+    return matched;
 }
 
 } // namespace des

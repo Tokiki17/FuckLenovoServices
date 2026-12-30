@@ -98,27 +98,33 @@ private:
 };
 
 DWORD ReadDpstPowerLevelOrDefault() noexcept {
-    des::UniqueRegKey key;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, des::kParamsRegPath, 0, KEY_READ, key.put()) !=
-        ERROR_SUCCESS) {
-        return 2u;
+    const wchar_t* const paths[2] = {des::kParamsRegPath, des::kPowerSliderRegPath};
+    for (const wchar_t* path : paths) {
+        des::UniqueRegKey key;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, key.put()) != ERROR_SUCCESS) {
+            continue;
+        }
+        DWORD val = 0u;
+        DWORD type = 0;
+        DWORD size = sizeof(val);
+        const LSTATUS st =
+            RegQueryValueExW(key.get(), L"Policy_DPSTPowerLevel", nullptr, &type,
+                             reinterpret_cast<LPBYTE>(&val), &size);
+        if (st == ERROR_SUCCESS && type == REG_DWORD && size == sizeof(DWORD)) {
+            return val;
+        }
     }
-    DWORD val = 2u;
-    DWORD type = 0;
-    DWORD size = sizeof(val);
-    const LSTATUS st =
-        RegQueryValueExW(key.get(), L"Policy_DPSTPowerLevel", nullptr, &type,
-                         reinterpret_cast<LPBYTE>(&val), &size);
-    if (st != ERROR_SUCCESS || type != REG_DWORD || size != sizeof(DWORD)) {
-        return 2u;
-    }
-    return val;
+    return 2u;
 }
 
 void TrySaveDpstPowerLevel(DWORD level) noexcept {
     des::UniqueRegKey key;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, des::kParamsRegPath, 0, KEY_SET_VALUE, key.put()) !=
-        ERROR_SUCCESS) {
+    LSTATUS st = RegOpenKeyExW(HKEY_LOCAL_MACHINE, des::kParamsRegPath, 0, KEY_SET_VALUE, key.put());
+    if (st == ERROR_FILE_NOT_FOUND || st == ERROR_PATH_NOT_FOUND) {
+        st = RegOpenKeyExW(HKEY_LOCAL_MACHINE, des::kPowerSliderRegPath, 0, KEY_SET_VALUE,
+                           key.put());
+    }
+    if (st != ERROR_SUCCESS) {
         return;
     }
     RegSetValueExW(key.get(), L"Policy_DPSTPowerLevel", 0, REG_DWORD,

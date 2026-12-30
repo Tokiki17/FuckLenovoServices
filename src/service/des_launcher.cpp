@@ -4,17 +4,37 @@
 #include <userenv.h>
 #include <wtsapi32.h>
 
+#include <utility>
+
 namespace tbm {
+
+namespace {
+
+constexpr DWORD kRespawnDebounceMs = 500u;
+constexpr ULONGLONG kRespawnRateWindowMs = 60000ull;
+
+void UnregisterWaitUnlocked(HANDLE waitHandle, bool blocking) noexcept {
+    if (waitHandle != nullptr) {
+        ::UnregisterWaitEx(waitHandle, blocking ? INVALID_HANDLE_VALUE : nullptr);
+    }
+}
+
+} // namespace
 
 DesLauncher::~DesLauncher() {
     Shutdown();
 }
 
-void DesLauncher::Configure(CertValidator& certValidator, PipeRpcServers& ipc, const std::wstring& companionExePath) {
+void DesLauncher::Configure(CertValidator& certValidator,
+                            PipeRpcServers& ipc,
+                            const std::wstring& companionExePath,
+                            HANDLE serviceStopEvent) {
     std::lock_guard<std::mutex> lock(mutex_);
     certValidator_ = &certValidator;
     ipc_ = &ipc;
     companionExePath_ = companionExePath;
+    serviceStopEvent_ = serviceStopEvent;
+    shuttingDown_ = false;
 }
 
 bool DesLauncher::IsRunningLocked() const noexcept {
@@ -24,9 +44,78 @@ bool DesLauncher::IsRunningLocked() const noexcept {
     return ::WaitForSingleObject(processHandle_.get(), 0u) == WAIT_TIMEOUT;
 }
 
+VOID CALLBACK DesLauncher::OnCompanionProcessExitedStatic(PVOID context, BOOLEAN /*timerOrWaitFired*/) noexcept {
+    auto* self = static_cast<DesLauncher*>(context);
+    if (self) {
+        self->OnCompanionProcessExited();
+    }
+}
+
+void DesLauncher::OnCompanionProcessExited() {
+    // Absorb normal logoff/shutdown races without polling.
+    if (serviceStopEvent_) {
+        if (::WaitForSingleObject(serviceStopEvent_, kRespawnDebounceMs) == WAIT_OBJECT_0) {
+            return;
+        }
+    }
+
+    HANDLE exitedWait = nullptr;
+    bool shouldRespawn = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shuttingDown_ || !processHandle_) {
+            return;
+        }
+        // If already replaced by a newer launch, ignore this stale callback.
+        if (::WaitForSingleObject(processHandle_.get(), 0u) == WAIT_TIMEOUT) {
+            return;
+        }
+
+        const DWORD exitedPid = processPid_;
+        const DWORD launchedSid = launchedSessionId_;
+        exitedWait = std::exchange(processWaitHandle_, nullptr);
+        ++launchGeneration_;
+        if (certValidator_) {
+            certValidator_->ClearCompanionLaunch();
+        }
+        processHandle_.reset();
+        processPid_ = 0u;
+        launchedSessionId_ = 0xFFFFFFFFu;
+
+        const DWORD activeSid = ::WTSGetActiveConsoleSessionId();
+        if (activeSid == 0u || activeSid == 0xFFFFFFFFu || activeSid != launchedSid) {
+            log::Write(log::Level::Info, L"des", L"Companion pid=%lu exited during session change (sid=%lu active=%lu)",
+                       exitedPid, launchedSid, activeSid);
+        } else {
+            const ULONGLONG now = ::GetTickCount64();
+            const std::size_t slot = unexpectedExitIdx_ % recentUnexpectedExitTicks_.size();
+            recentUnexpectedExitTicks_[slot] = now;
+            ++unexpectedExitIdx_;
+            const ULONGLONG oldest = recentUnexpectedExitTicks_[unexpectedExitIdx_ % recentUnexpectedExitTicks_.size()];
+            if (unexpectedExitIdx_ >= recentUnexpectedExitTicks_.size() &&
+                (now - oldest) < kRespawnRateWindowMs) {
+                log::Write(log::Level::Warn, L"des",
+                           L"Companion pid=%lu exited repeatedly (>=3 in 60s); suppressing auto-respawn",
+                           exitedPid);
+            } else {
+                log::Write(log::Level::Info, L"des", L"Companion pid=%lu exited unexpectedly; respawning in sid=%lu",
+                           exitedPid, launchedSid);
+                shouldRespawn = true;
+            }
+        }
+    }
+
+    // Never pass INVALID_HANDLE_VALUE from inside the wait callback itself.
+    UnregisterWaitUnlocked(exitedWait, false);
+
+    if (shouldRespawn) {
+        EnsureLaunchedInActiveSession();
+    }
+}
+
 bool DesLauncher::EnsureLaunchedInActiveSession() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!certValidator_ || companionExePath_.empty()) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (shuttingDown_ || !certValidator_ || companionExePath_.empty()) {
         return false;
     }
 
@@ -39,7 +128,15 @@ bool DesLauncher::EnsureLaunchedInActiveSession() {
     if (IsRunningLocked() && launchedSessionId_ == sessionId) {
         return true;
     }
-    if (IsRunningLocked()) {
+    if (processHandle_ || processWaitHandle_) {
+        ++launchGeneration_;
+        HANDLE oldWait = std::exchange(processWaitHandle_, nullptr);
+        lock.unlock();
+        UnregisterWaitUnlocked(oldWait, true);
+        lock.lock();
+        if (shuttingDown_) {
+            return false;
+        }
         StopLocked();
     }
 
@@ -135,6 +232,21 @@ bool DesLauncher::EnsureLaunchedInActiveSession() {
     processHandle_ = std::move(hProc);
     processPid_ = pi.dwProcessId;
     launchedSessionId_ = sessionId;
+    ++launchGeneration_;
+
+    HANDLE rawWait = nullptr;
+    if (::RegisterWaitForSingleObject(
+            &rawWait,
+            processHandle_.get(),
+            &DesLauncher::OnCompanionProcessExitedStatic,
+            this,
+            INFINITE,
+            WT_EXECUTEONLYONCE)) {
+        processWaitHandle_ = rawWait;
+    } else {
+        log::Write(log::Level::Warn, L"des", L"RegisterWaitForSingleObject(companion) failed gle=%lu", ::GetLastError());
+    }
+
     log::Write(log::Level::Info, L"des", L"Launched %s pid=%lu sid=%lu",
                companionExePath_.c_str(), processPid_, launchedSessionId_);
     return true;
@@ -163,10 +275,20 @@ void DesLauncher::StopLocked() {
 
 void DesLauncher::OnSessionChange(DWORD eventType, DWORD sessionId) {
     if (eventType == WTS_SESSION_LOGOFF) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (sessionId == launchedSessionId_) {
-            log::Write(log::Level::Info, L"des", L"Session logoff sid=%lu; stopping companion", sessionId);
-            StopLocked();
+        HANDLE oldWait = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (sessionId == launchedSessionId_) {
+                log::Write(log::Level::Info, L"des", L"Session logoff sid=%lu; stopping companion", sessionId);
+                ++launchGeneration_;
+                oldWait = std::exchange(processWaitHandle_, nullptr);
+                lock.unlock();
+                UnregisterWaitUnlocked(oldWait, true);
+                lock.lock();
+                if (sessionId == launchedSessionId_) {
+                    StopLocked();
+                }
+            }
         }
     } else if (eventType == WTS_SESSION_LOGON || eventType == WTS_CONSOLE_CONNECT) {
         log::Write(log::Level::Info, L"des", L"Session logon/connect sid=%lu; launching companion", sessionId);
@@ -175,8 +297,17 @@ void DesLauncher::OnSessionChange(DWORD eventType, DWORD sessionId) {
 }
 
 void DesLauncher::Shutdown() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    StopLocked();
+    HANDLE oldWait = nullptr;
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        shuttingDown_ = true;
+        ++launchGeneration_;
+        oldWait = std::exchange(processWaitHandle_, nullptr);
+        lock.unlock();
+        UnregisterWaitUnlocked(oldWait, true);
+        lock.lock();
+        StopLocked();
+    }
 }
 
 } // namespace tbm

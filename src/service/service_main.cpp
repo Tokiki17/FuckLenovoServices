@@ -104,7 +104,6 @@ ULONG CALLBACK SuspendResumeCallback(PVOID context, ULONG type, PVOID /*setting*
     }
     tbm::log::Write(tbm::log::Level::Info, L"svc", L"SuspendResume event type=0x%lX", type);
     if (type == PBT_APMRESUMEAUTOMATIC || type == PBT_APMRESUMESUSPEND) {
-        ctx->ipf.RequestTelemetryRefresh();
         ctx->des.EnsureLaunchedInActiveSession();
     }
     return ERROR_SUCCESS;
@@ -173,12 +172,8 @@ void HandlePowerSettingEvent(ServiceContext& ctx, const POWERBROADCAST_SETTING* 
         const bool isAc = (dataVal == 0u);
         ctx.acPowerOnline.store(isAc, std::memory_order_relaxed);
         tbm::log::Write(tbm::log::Level::Info, L"pwr", L"Power source changed isAc=%d", isAc ? 1 : 0);
-        ctx.ipf.RequestTelemetryRefresh();
     } else if (GuidEquals(g, kGuidScreenState)) {
         tbm::log::Write(tbm::log::Level::Info, L"pwr", L"Screen state=%u", dataVal);
-        if (dataVal != 0u) {
-            ctx.ipf.RequestTelemetryRefresh();
-        }
     } else if (GuidEquals(g, kGuidDispatcherEnable)) {
         if (ctx.dispatcherSkipInitial.exchange(false, std::memory_order_relaxed)) {
             return;
@@ -201,8 +196,7 @@ void HandlePowerSettingEvent(ServiceContext& ctx, const POWERBROADCAST_SETTING* 
 void HandleOemControl(ServiceContext& ctx, DWORD control) {
     const bool isAc = ctx.acPowerOnline.load(std::memory_order_relaxed);
     switch (control) {
-    case 0x94u: // OEM extreme perf / FG app info
-        ctx.ipf.RequestTelemetryRefresh();
+    case 0x94u: // OEM extreme perf / FG app info (kept for SCM contract compatibility)
         break;
     case 0xA3u: // New ITS Intelligent
         if (isAc && ctx.geekActive.exchange(false, std::memory_order_relaxed)) {
@@ -267,11 +261,8 @@ void HandleOemControl(ServiceContext& ctx, DWORD control) {
             ctx.power.UpdateVantageSettingBits(0x10u, 0x02u);
         }
         break;
-    case 0xB2u: // FG change
-        ctx.ipf.RequestTelemetryRefresh();
-        break;
-    case 0xB3u: // FocusUI change
-        ctx.ipf.RequestTelemetryRefresh();
+    case 0xB2u: // FG change (kept for SCM contract compatibility)
+    case 0xB3u: // FocusUI change (kept for SCM contract compatibility)
         break;
     case 0xB4u: // AQM background
         ctx.minifilter.CheckBackground_AQM();
@@ -447,9 +438,6 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         },
         [&ctx](std::uint32_t state) {
             tbm::log::Write(tbm::log::Level::Info, L"flt", L"ConsoleDisplayState=%u", state);
-            if (state == 1u) {
-                ctx.ipf.RequestTelemetryRefresh();
-            }
         });
 
     ctx.power.Start(
@@ -466,7 +454,6 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
         },
         [&ctx](std::uint32_t newMode) {
             ctx.ipf.PostOemVar(2u, newMode);
-            ctx.ipf.RequestTelemetryRefresh();
         });
 
     ctx.wmi.Start(
@@ -487,9 +474,8 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     cbs.onRpcMessage = [&ctx](std::uint32_t flag, std::uint32_t pid, const std::wstring& imageName, std::uint32_t /*appInfo2Ai*/) {
         if (flag == tbm::wire::kRpcFlagFgChange || flag == tbm::wire::kRpcFlagFgChangeApp) {
             ctx.minifilter.OnForegroundProcessChange(pid, tbm::policy::ExtractExeStemLower(imageName));
-            ctx.ipf.RequestTelemetryRefresh();
         } else if (flag == tbm::wire::kRpcFlagFocusUi) {
-            ctx.ipf.RequestTelemetryRefresh();
+            // Kept for MS-RPC wire compatibility; unread background telemetry refresh is retired.
         } else if (flag == tbm::wire::kRpcFlagAqmBackground) {
             ctx.minifilter.TrackAqmProcess(pid);
         }
@@ -506,7 +492,7 @@ void WINAPI ServiceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     };
 
     ctx.ipc.Start(ctx.cfg, ctx.certValidator, companionPath, std::move(cbs));
-    ctx.des.Configure(ctx.certValidator, ctx.ipc, companionPath);
+    ctx.des.Configure(ctx.certValidator, ctx.ipc, companionPath, ctx.stopEvent.get());
 
     SetSvcStatus(ctx, SERVICE_RUNNING);
     tbm::log::Write(tbm::log::Level::Info, L"svc", L"Service running (build=%u hybrid=%d)",

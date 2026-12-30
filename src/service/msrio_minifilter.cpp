@@ -13,7 +13,6 @@ namespace {
 
 constexpr DWORD kConnectMaxRetries = 3u;
 constexpr DWORD kConnectRetryDelayMs = 1500u;
-constexpr DWORD kProcMonitorIntervalMs = 30000u;
 constexpr ULONG kProcessPowerThrottlingStateInfoClass = 0x4Du;
 
 struct PowerThrottlingState {
@@ -36,16 +35,37 @@ std::uint64_t GetSystemTime100ns() noexcept {
     return FileTimeToU64(ft);
 }
 
-void SafeCopyWide(wchar_t* dst, std::size_t dstCount, const wchar_t* src, std::size_t srcCount) noexcept {
-    if (dstCount == 0) {
+void ExtractExeStemLowerToBuf(const wchar_t* imageFileName,
+                              std::size_t maxInLen,
+                              wchar_t (&outStem)[64]) noexcept {
+    outStem[0] = L'\0';
+    if (!imageFileName || maxInLen == 0) {
         return;
     }
     std::size_t len = 0;
-    while (len < srcCount && len + 1 < dstCount && src[len] != L'\0') {
-        dst[len] = src[len];
+    std::size_t baseStart = 0;
+    while (len < maxInLen && imageFileName[len] != L'\0') {
+        if (imageFileName[len] == L'\\' || imageFileName[len] == L'/') {
+            baseStart = len + 1u;
+        }
         ++len;
     }
-    dst[len] = L'\0';
+    std::size_t outLen = 0;
+    for (std::size_t i = baseStart; i < len && outLen + 1u < _countof(outStem); ++i) {
+        wchar_t ch = imageFileName[i];
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch + (L'a' - L'A'));
+        }
+        outStem[outLen++] = ch;
+    }
+    if (outLen > 4u &&
+        outStem[outLen - 4u] == L'.' &&
+        outStem[outLen - 3u] == L'e' &&
+        outStem[outLen - 2u] == L'x' &&
+        outStem[outLen - 1u] == L'e') {
+        outLen -= 4u;
+    }
+    outStem[outLen] = L'\0';
 }
 
 bool ContainsAsciiInsensitive(const std::wstring& haystack, const wchar_t* needleLower) noexcept {
@@ -79,7 +99,6 @@ bool MinifilterEngine::Start(const policy::PolicyConfig& cfg,
 
     consumerThread_ = std::jthread([this](std::stop_token st) { ConsumerThread(st); });
     listenerThread_ = std::jthread([this](std::stop_token st) { PortListenerThread(st); });
-    procMonitorThread_ = std::jthread([this](std::stop_token st) { CreateProcMonitorThread(st); });
     return true;
 }
 
@@ -95,7 +114,6 @@ void MinifilterEngine::Stop() {
 
     listenerThread_.request_stop();
     consumerThread_.request_stop();
-    procMonitorThread_.request_stop();
 
     if (listenerThread_.joinable()) {
         listenerThread_.join();
@@ -103,21 +121,12 @@ void MinifilterEngine::Stop() {
     if (consumerThread_.joinable()) {
         consumerThread_.join();
     }
-    if (procMonitorThread_.joinable()) {
-        procMonitorThread_.join();
-    }
 
     stopEvent_.reset();
     {
         std::lock_guard<std::mutex> lock(queueMutex_);
         createQueue_.clear();
         exitPidSet_.clear();
-    }
-    {
-        std::lock_guard<std::mutex> lock(procMapMutex_);
-        procMaps_[0].clear();
-        procMaps_[1].clear();
-        activeMapIdx_ = 0;
     }
 }
 
@@ -204,13 +213,10 @@ void MinifilterEngine::PortListenerThread(std::stop_token st) {
         const auto& p = msg.payload;
         switch (p.eventType) {
         case wire::LnvFilterEventType::ProcessCreate: {
-            wire::ProcQueueEntry entry{};
+            CompactProcCreateEvent entry{};
             entry.pid = p.pidOrDisplayState;
             entry.parentPid = p.parentPid;
-            SafeCopyWide(entry.imageFileName, _countof(entry.imageFileName),
-                         p.imageFileName, _countof(p.imageFileName));
-            SafeCopyWide(entry.commandLine, _countof(entry.commandLine),
-                         p.commandLine, _countof(p.commandLine));
+            ExtractExeStemLowerToBuf(p.imageFileName, _countof(p.imageFileName), entry.stemLower);
             {
                 std::lock_guard<std::mutex> lock(queueMutex_);
                 if (createQueue_.size() >= kMaxQueueCapacity) {
@@ -255,7 +261,7 @@ void MinifilterEngine::EnqueueProcessExit(std::uint32_t pid) {
 
 void MinifilterEngine::ConsumerThread(std::stop_token st) {
     while (!st.stop_requested()) {
-        std::vector<wire::ProcQueueEntry> creates;
+        std::vector<CompactProcCreateEvent> creates;
         std::vector<std::array<std::uint32_t, 8>> exitBatches;
 
         {
@@ -294,7 +300,7 @@ void MinifilterEngine::ConsumerThread(std::stop_token st) {
     }
 }
 
-bool MinifilterEngine::IsProtectedAntivirusProcess(const std::wstring& stemLower) const {
+bool MinifilterEngine::IsProtectedAntivirusProcess(std::wstring_view stemLower) const noexcept {
     return stemLower == L"msmpeng" ||
            stemLower == L"securityhealthservice" ||
            stemLower == L"nissrv" ||
@@ -304,22 +310,18 @@ bool MinifilterEngine::IsProtectedAntivirusProcess(const std::wstring& stemLower
            stemLower == L"mbamservice";
 }
 
-void MinifilterEngine::HandleProcessCreate(const wire::ProcQueueEntry& entry) {
+void MinifilterEngine::HandleProcessCreate(const CompactProcCreateEvent& entry) {
     if (entry.pid == 0) {
         return;
     }
-    const std::wstring stemLower = policy::ExtractExeStemLower(entry.imageFileName);
-    {
-        std::lock_guard<std::mutex> lock(procMapMutex_);
-        procMaps_[activeMapIdx_][entry.pid] = stemLower;
-    }
+    const std::wstring_view stemLower(entry.stemLower);
 
     if (IsProtectedAntivirusProcess(stemLower)) {
         return;
     }
 
     // EcoQoS + affinity when Policy_BenchWA & 0x8000 is enabled.
-    if (cfg_.benchWaEcoQoS && stemLower.find(L"benchmark") != std::wstring::npos) {
+    if (cfg_.benchWaEcoQoS && stemLower.find(L"benchmark") != std::wstring_view::npos) {
         const std::uint64_t mask = topo_.last2LittleCoreMask != 0u
             ? topo_.last2LittleCoreMask
             : topo_.littleCoreMask;
@@ -327,7 +329,8 @@ void MinifilterEngine::HandleProcessCreate(const wire::ProcQueueEntry& entry) {
     }
 
     // ironcad / cdraft_m affinity pin when launched from explorer.exe (spec-power-policy.md Section 5.4).
-    if (stemLower.find(L"ironcad") != std::wstring::npos || stemLower.find(L"cdraft_m") != std::wstring::npos) {
+    if (stemLower.find(L"ironcad") != std::wstring_view::npos ||
+        stemLower.find(L"cdraft_m") != std::wstring_view::npos) {
         UniqueNullHandle hParent = OpenProcessQueryLimited(entry.parentPid);
         if (hParent) {
             const std::wstring parentPath = QueryProcessImagePath(hParent.get());
@@ -386,19 +389,6 @@ void MinifilterEngine::ApplyEcoQoSAndAffinity(DWORD pid, std::uint64_t affinityM
                 }
             }
         }
-    }
-}
-
-void MinifilterEngine::CreateProcMonitorThread(std::stop_token st) {
-    while (!st.stop_requested()) {
-        const DWORD wr = ::WaitForSingleObject(stopEvent_.get(), kProcMonitorIntervalMs);
-        if (wr == WAIT_OBJECT_0 || st.stop_requested()) {
-            break;
-        }
-        std::lock_guard<std::mutex> lock(procMapMutex_);
-        const std::size_t oldIdx = activeMapIdx_;
-        procMaps_[oldIdx].clear();
-        activeMapIdx_ = 1u - activeMapIdx_;
     }
 }
 

@@ -121,7 +121,30 @@ void WriteReportOutput(const std::wstring& outPath, const std::string& text) {
     }
 }
 
-int RunSelfTest(const std::wstring& outPath) {
+struct ParentWaitContext {
+    HANDLE stop_event = nullptr;
+    HWND msg_hwnd = nullptr;
+    DWORD msg_thread_id = 0;
+};
+
+VOID CALLBACK OnParentServiceExited(PVOID lpParameter, BOOLEAN /*timerOrWaitFired*/) noexcept {
+    const auto* ctx = static_cast<const ParentWaitContext*>(lpParameter);
+    if (!ctx) {
+        return;
+    }
+    if (ctx->stop_event) {
+        SetEvent(ctx->stop_event);
+    }
+    bool posted = false;
+    if (ctx->msg_hwnd != nullptr && IsWindow(ctx->msg_hwnd)) {
+        posted = (PostMessageW(ctx->msg_hwnd, WM_CLOSE, 0, 0) != FALSE);
+    }
+    if (!posted && ctx->msg_thread_id != 0) {
+        PostThreadMessageW(ctx->msg_thread_id, WM_QUIT, 0, 0);
+    }
+}
+
+int RunSelfTest(const std::wstring& outPath, bool requireLenovoHost) {
     std::ostringstream oss;
     bool allPass = true;
 
@@ -215,6 +238,21 @@ int RunSelfTest(const std::wstring& outPath) {
                   cfg.its_current_setting, cfg.app_rules.size());
     oss << cfgBuf;
 
+    des::UniqueRegKey svcKeyProbe;
+    const bool hasServiceKey =
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, des::kSvcRootRegPath, 0, KEY_READ, svcKeyProbe.put()) ==
+        ERROR_SUCCESS;
+    svcKeyProbe.reset();
+    if (hasServiceKey || requireLenovoHost) {
+        check("Config loader read-only smoke test (DispatcherFunc != 0)",
+              cfg.dispatcher_func != 0u);
+        if ((cfg.bench_wa & 0x2u) != 0u) {
+            check("Config loader !*.exe app rules non-empty", !cfg.app_rules.empty());
+        }
+    } else {
+        oss << "[SKIP] LenovoProcessManagement registry key not present on this host\r\n";
+    }
+
     // Verify RemoveExitPid compiles and behaves cleanly on empty map.
     des::UniqueNullHandle testStop(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     des::ForegroundRawInputController fgTest(cfg, testStop.get(), {});
@@ -260,18 +298,21 @@ int RunSelfTest(const std::wstring& outPath) {
 
 int wmain(int argc, wchar_t* argv[]) {
     bool selfTest = false;
+    bool requireLenovoHost = false;
     std::wstring outPath;
 
     for (int i = 1; i < argc; ++i) {
         if (_wcsicmp(argv[i], L"--self-test") == 0) {
             selfTest = true;
+        } else if (_wcsicmp(argv[i], L"--require-lenovo-host") == 0) {
+            requireLenovoHost = true;
         } else if (_wcsicmp(argv[i], L"--out") == 0 && (i + 1) < argc) {
             outPath = argv[++i];
         }
     }
 
     if (selfTest) {
-        return RunSelfTest(outPath);
+        return RunSelfTest(outPath, requireLenovoHost);
     }
 
     // Single-instance mutex (RAII).
@@ -281,7 +322,8 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     // Strict parent-process check against <des_dir>\ThinkBookDispatcher.exe (zero leaked handles).
-    if (!des::VerifyParentIsThinkBookDispatcher()) {
+    des::UniqueNullHandle parentSyncHandle;
+    if (!des::VerifyParentIsThinkBookDispatcher(nullptr, nullptr, &parentSyncHandle)) {
         return -1;
     }
 
@@ -314,13 +356,25 @@ int wmain(int argc, wchar_t* argv[]) {
     rpcClientPtr.store(&pipeRpcClient, std::memory_order_release);
     pipeRpcClient.Start(fgController.message_hwnd(), fgController.message_thread_id());
 
+    ParentWaitContext parentWaitCtx{stopEvent.get(), fgController.message_hwnd(),
+                                    fgController.message_thread_id()};
+    des::UniqueWaitHandle parentWait;
+    if (parentSyncHandle) {
+        HANDLE rawWait = nullptr;
+        if (RegisterWaitForSingleObject(&rawWait, parentSyncHandle.get(), &OnParentServiceExited,
+                                        &parentWaitCtx, INFINITE, WT_EXECUTEONLYONCE)) {
+            parentWait.reset(rawWait);
+        }
+    }
+
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
-    // Reverse-order clean teardown: pipe/RPC first, then hooks/raw input/workers/window, then mutex.
+    // Reverse-order clean teardown: unregister parent wait first, then pipe/RPC, then FG/window.
+    parentWait.reset();
     SetEvent(stopEvent.get());
     rpcClientPtr.store(nullptr, std::memory_order_release);
     pipeRpcClient.Stop();

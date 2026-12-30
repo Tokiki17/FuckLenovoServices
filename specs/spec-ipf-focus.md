@@ -240,9 +240,9 @@ Verified in `LenovoIPF.dll` (`0x180003EA0 -> 0x4180 -> 0x4780 -> 0x4580 -> 0x449
 6. If registry lookup fails or file is missing, falls back to `GetSystemDirectoryA` + `"\Intel\IPF"` (`0x18001E580` / `ipfcore.dll!0x18009D3F0`) + DLL filename.
 7. Loads the resolved absolute path with `LoadLibraryExA(fullPath, NULL, 0x1000)` (`LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`).
 
-Result for `ThinkBookDispatcher.exe` in `C:\Program Files\ThinkBookManager\Dispatcher\`:
+Result for `ThinkBookDispatcher.exe`:
 - `ipfcore.dll` and `ipfipc.dll` resolution is independent of caller executable directory. No extra `PATH`, `AddDllDirectory`, `SetDllDirectoryW`, or environment setup is required to resolve `ipfcore.dll` or `ipfipc.dll`.
-- `ThinkBookDispatcher.exe` only needs to load `LenovoIPF.dll` itself (either copied into its directory or loaded via explicit full path from the DriverStore package directory).
+- `active` `CertValidator::ResolveSupportDllPath` (`src/service/cert_validator.cpp`) resolves `LenovoIPF.dll` from `<svc_dir>\LenovoIPF.dll` first (staged from `DriverStore` by `install.ps1`), with automatic `DriverStore` `lnvprocessmanagement.inf_amd64_*` discovery as `fallback`.
 
 ### 1.7 Caller Binary Path and Signature Checks
 
@@ -290,6 +290,7 @@ Result for `ThinkBookDispatcher.exe` in `C:\Program Files\ThinkBookManager\Dispa
   - CPU/workload double thresholds: `20.0` (`0x140112120`), `60.0` (`0x140112140`).
   - Idle detector (`0x140036C60`): tick counter `[this + 0x1190]` wraps at `0xB4` (180) normally or `0xE10` (3600) when flag bit 15 of `[this + 0xB24]` is set; compares `[this + 0x111C]` against `10 * [this + 0x1B8]` (or `1 * [this + 0x1B8]`).
   - `Send_LA4_Info` (`0x1400397D0`): triggers on `[rax + 0x0C] > 0x55` (85) or heartbeat counter `[0x1401CBDC4] > 0x12C` (300); clamps doubles at `200.0` (`0x140112178` -> `0xC8`).
+- **Clean-room status (`retired`, `src/service/ipf_pdh_engine.cpp`):** `IpfProcessThread` remains `active` as a pure event-driven `INFINITE`-wait OEM variable sender (`SendOEMVUpdate` with ESIF reconnect retry and one-time startup `GetDefaultPLX` baseline check). Background ESIF telemetry polling (`GetSystemPowerValue` / `GetCpuTempValue` / `RequestTelemetryRefresh`) and `MlScenarioWorkerThread` 1 Hz 13-counter PDH polling (including the `pdh.dll` import) are `retired` because no consumer reads the snapshot and background PL1/PL2 overrides remain disabled.
 
 ### 2.3 Exact PDH Counter Paths (`pdh.dll` imported directly)
 
@@ -319,7 +320,7 @@ PDH retry policy (`0x140057940`): if `[perf + 0x08] == 0` for 5 consecutive poll
 
 Parsed in config loader `0x14007C470` (`0x14007F0B7..0x14007FDF8`) using `0x140022A80`, which parses delimiter-separated unsigned decimal integers (`0`..`9` digits, advancing past non-digits such as `:` and `;`) from `REG_SZ` values into a `uint32_t[]` buffer.
 
-Reference values from `backups\LenovoProcessManagement.reg`:
+Reference values from `historical` local capture snapshot `backups\LenovoProcessManagement.reg` (gitignored, not present in a fresh checkout):
 - `Policy_DynamicPLx = dword:0x0c` (12)
 - `Policy_PowerBucket = "0:15;10:30;25:45;38:50;40:70;60:80;70:100;"`
 - `Policy_CPPC = "50:80;50:72;50:72;40:60;40:50;40:50;30:50;30:50"`
@@ -352,7 +353,7 @@ Exact binary behavior in `0x14007F0B7..0x14007FDF8`:
   4. Clears that map (`0x14008EB40`).
   5. Toggles active index `0x1401CBDA4` between `0` and `1`.
   6. Unlocks critical section.
-- `ThinkBookDispatcher.exe` must replace this infinite loop with a stop-event-aware wait (`WaitForSingleObject(stopEvent, 30000)`).
+- **Clean-room status (`retired`, `src/service/msrio_minifilter.cpp`):** The 30 s `CreateProcMonitor` timer thread and its unread double-buffered map are `retired` in `ThinkBookDispatcher.exe`.
 
 ---
 
@@ -422,14 +423,14 @@ using FnPowerSetUserConfigDCPowerMode = uint32_t(__cdecl*)(const GUID* powerMode
 - Handler delivery (`0x180001360`): calls `sender->get_CurrentProcessId(&pid)` (vtable `+0xA0`), then invokes `callback(userData, pid)`. No executable path and no window handle are provided.
 - Critical caveat: `EnableUIAutomationFocusChange` stores `pAuto` and `handler` only in local stack variables (`[rsp+0x40]`, `[rsp+0x38]`) rather than returning them via out-parameters, and unconditionally calls `CoUninitialize()` at `0x180001155` before returning. Callers therefore cannot obtain valid pointers to pass to `UNEnableUIAutomationFocusChange`, and the COM object lifetime is bound to an uninitialized apartment unless the caller already called `CoInitializeEx(NULL, COINIT_MULTITHREADED)` beforehand. `ThinkBookDispatcher.exe` should implement UI Automation focus tracking directly (or `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, ...)`) instead of calling those two exports.
 
-### 3.4 Caller Handling in `LNVDispatcherService.exe`
+### 3.4 Caller Handling in `LNVDispatcherService.exe` and `ThinkBookDispatcher.exe`
 
-- Loader (`0x14001DB70`, called from config loader `0x14007C470` at `0x140080AF4`):
+- **Stock loader (`historical`, `0x14001DB70`, called from config loader `0x14007C470` at `0x140080AF4`):**
   - Checks OS build `>= 26100` (`0x65F4`, Windows 11 24H2).
   - Builds `<exeDir>\LenovoFouceUI.dll`.
   - Calls `ValidateCertFile` (`0x14009F0A0`, backed by `WINTRUST.dll!WinVerifyTrust`). If it returns non-zero, logs `"LenovoAssemblyValidation::DLL ValidateAssembly not trust %u."` and skips loading.
   - Calls `LoadLibraryW` (stores handle at `0x1401508F8`) and resolves ONLY the three `PowerSetUserConfig*` exports (`0x140150910`, `0x140150918`, `0x140150920`).
-- `EnableUIAutomationFocusChange` and `UNEnableUIAutomationFocusChange` are NOT imported or resolved by `LNVDispatcherService.exe` or `LNV_DES.exe`.
+- **Clean-room status (`src/service/power_dytc_its.cpp`):** `LenovoFouceUI.dll` `PowerSetUserConfig*` exports (validated via `CertValidator::ValidateAssemblyFile` on build `>= 26100`) are `active`, with `powrprof.dll!PowerSetUserConfigured{AC,DC}PowerMode` as `fallback`. `EnableUIAutomationFocusChange` and `UNEnableUIAutomationFocusChange` are `retired` (never imported or resolved).
 - Call sites:
   - `PowerSetUserConfigPowerMode`: `0x14001EC30` (and checked at `0x14001EDD9`, `0x14001EFAA` inside `EcoWorkerThread::UpdatePowerMode` `0x14001EB30`).
   - `PowerSetUserConfigACPowerMode`: `0x14005DD88` (inside `0x14005DBA0`).
@@ -498,6 +499,7 @@ using FnDllStop      = int32_t(__cdecl*)();
   - Output thread (`0x1800081ED..0x18000821E`) invokes `cb(&0x180058520, ctx)` ONLY when `dword [0x180058518] != 0`, then clears `0x180058518 = 0`. A full scan of `Lenovo.Event.dll` shows NO RIP-relative instruction writing a non-zero value to `0x180058518`.
   - In `LNVDispatcherService.exe`, both `Event_Start_wrap` (`0x1400397B0`) and `Event_Stop` (`0x140039F40`) start with unconditional `jmp` instructions skipping `setEventCB`, `dllmainstart`, and `dllstop` (`0x1400397B9: jmp 0x1400397C6`, `0x140039F49: jmp 0x140039F69`). The callback (`0x140034C30`) reads `*(uint32_t*)(data + 0x218)` (`fps`), casts to `uint8_t`, and stores at `[ctx + 0x12F8]`.
 - Caller binary path / signature checks: NONE. `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION = 0x1000)` + `QueryFullProcessImageNameW` at `0x1800071A4`/`0x1800071CC` only resolves image names of DXGI/D3D9 presenter target PIDs.
+- **Clean-room status:** `Lenovo.Event.dll` PresentMon ETW consumer is `retired` in `ThinkBookDispatcher.exe` (never loaded or invoked).
 
 ---
 

@@ -10,7 +10,6 @@
 #include <set>
 #include <string>
 #include <thread>
-#include <vector>
 
 namespace des {
 
@@ -35,7 +34,7 @@ struct ProcCacheEntry {
     std::uint32_t parent_pid = 0;
 };
 
-// Callback invoked for 0x94 (flag 2), 0xB2 (flag 1), 0xB3 (flag 3).
+// Callback invoked for 0x94 (flag 2) and 0xB2 (flag 1).
 using ControlNotifyCallback =
     std::function<void(DWORD dwControl, std::uint32_t size, const std::uint8_t* data)>;
 
@@ -76,15 +75,9 @@ private:
     static void CALLBACK WinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject,
                                       LONG idChild, DWORD eventThread, DWORD eventTime) noexcept;
 
-    void OnWmInput(LPARAM lParam) noexcept;
     void HandleWinEvent(HWND hwnd, LONG idObject, LONG idChild) noexcept;
 
-    bool RegisterRawInput(HWND target) const noexcept;
-    void UnregisterRawInput() const noexcept;
-
-    void WatchdogThreadProc();
     void ForegroundWorkerProc();
-    void InputActivityWorkerProc();
 
     void RunForegroundEvaluation(HWND eventHwnd, LONG idObject, LONG idChild);
     bool LookupOrQueryProcess(std::uint32_t pid, ProcCacheEntry& out);
@@ -95,24 +88,20 @@ private:
     void SendForegroundPayload(DWORD dwControl, std::uint32_t pid, const std::wstring& appName,
                                std::uint32_t appInfo2Ai);
 
-    static bool WaitStoppableMs(HANDLE stopEvent, DWORD ms) noexcept;
+    DWORD WaitForStopOrNewFgEvent(DWORD timeoutMs) const noexcept;
 
     const DesConfig config_;
     HANDLE stop_event_ = nullptr;
     ControlNotifyCallback notify_cb_;
 
     UniqueNullHandle fg_event_;
-    UniqueNullHandle activity_event_;
     ScopedHwnd msg_hwnd_;
     UniqueWinEventHook win_event_hook_;
     DWORD msg_thread_id_ = 0;
-    bool raw_input_registered_ = false;
     bool started_ = false;
 
     std::atomic<bool> fg_hook_enabled_{false};
-    std::atomic<bool> explorer_fg_{false};
     std::atomic<bool> force_eval_{false};
-    std::atomic<bool> uwp_retry_flag_{false};
 
     mutable std::mutex pending_mutex_;
     HWND pending_hwnd_ = nullptr;
@@ -124,8 +113,6 @@ private:
 
     std::map<std::uint32_t, DWORD> saved_priorities_;
 
-    std::vector<BYTE> raw_input_buf_;
-
     std::uint32_t self_pid_ = 0;
     std::uint32_t prev_fg_pid_ = 0;
     std::uint32_t prev_event_pid_ = 0;
@@ -133,9 +120,7 @@ private:
     std::uint8_t last_nonzero_nibble_ = 0;
     std::uint8_t current_nibble_ = 0;
 
-    std::jthread watchdog_thread_;
     std::jthread fg_worker_thread_;
-    std::jthread activity_worker_thread_;
 
     static std::atomic<ForegroundRawInputController*> s_active_instance_;
 };

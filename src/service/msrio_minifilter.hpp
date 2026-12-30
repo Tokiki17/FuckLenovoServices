@@ -11,6 +11,8 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -63,15 +65,20 @@ private:
         float         lastCpuPct = 0.0f;
     };
 
+    struct CompactProcCreateEvent {
+        std::uint32_t pid = 0;
+        std::uint32_t parentPid = 0;
+        wchar_t       stemLower[64]{};
+    };
+
     void PortListenerThread(std::stop_token st);
     void ConsumerThread(std::stop_token st);
-    void CreateProcMonitorThread(std::stop_token st);
 
-    void HandleProcessCreate(const wire::ProcQueueEntry& entry);
+    void HandleProcessCreate(const CompactProcCreateEvent& entry);
     void EnqueueProcessExit(std::uint32_t pid);
     void ApplyEcoQoSAndAffinity(DWORD pid, std::uint64_t affinityMask);
     void ApplyProcessAffinity(DWORD pid, std::uint64_t affinityMask);
-    bool IsProtectedAntivirusProcess(const std::wstring& stemLower) const;
+    bool IsProtectedAntivirusProcess(std::wstring_view stemLower) const noexcept;
 
     policy::PolicyConfig cfg_{};
     policy::CpuTopology  topo_{};
@@ -81,21 +88,15 @@ private:
     UniqueNullHandle stopEvent_;
     std::jthread listenerThread_;
     std::jthread consumerThread_;
-    std::jthread procMonitorThread_;
 
-    // Copy-by-value bounded deque (no off-by-one, no raw pointer race).
+    // Compact copy-by-value bounded deque (skips unused 2 KB command line).
     static constexpr std::size_t kMaxQueueCapacity = 200u;
     std::mutex queueMutex_;
     std::condition_variable queueCv_;
-    std::deque<wire::ProcQueueEntry> createQueue_;
+    std::deque<CompactProcCreateEvent> createQueue_;
     std::unordered_set<std::uint32_t> exitPidSet_;
     bool stopping_ = false;
     std::atomic<std::uint64_t> droppedEvents_{0};
-
-    // Double-buffered 30s CreateProcMonitor maps.
-    std::mutex procMapMutex_;
-    std::unordered_map<std::uint32_t, std::wstring> procMaps_[2];
-    std::size_t activeMapIdx_ = 0;
 
     // Background CPU tracking maps (AQM / APMBench / DCC).
     std::mutex bgMutex_;

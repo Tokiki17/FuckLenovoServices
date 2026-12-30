@@ -30,7 +30,7 @@ Clean-room C++20 replacement for Lenovo `LenovoProcessManagement` (`LNVDispatche
 
 | 指标 | 原版未修补 v3.2.0.40 | 阶段二原生 C++20 双端 |
 | --- | ---: | ---: |
-| 服务与桌面伴侣体积 | 1,463,016 B + 550,120 B | ~381 KB + ~293 KB |
+| 服务与桌面伴侣体积 | 1,463,016 B + 550,120 B | ~368 KB + ~287 KB |
 | 1,000 次短命进程总句柄增量 | 662 -> 685 (+23) | 561 -> 559 (-2) |
 | 1,000 次短命进程 `Process` 句柄增量 | 4 -> 12 (+8) | 1 -> 1 (0) |
 | 1,000 次短命进程 `Token` 句柄增量 | 4 -> 11 (+7) | 1 -> 1 (0) |
@@ -42,25 +42,26 @@ Clean-room C++20 replacement for Lenovo `LenovoProcessManagement` (`LNVDispatche
 ### 适用范围与诚实声明
 
 - 适用系统：64 位 Windows 10/11，已安装受影响 `LenovoProcessManagement` 与 `LnvMSRIO` 驱动包的联想笔记本。
-- 已完整实机验证机型：ThinkBook 16 G8+ IPH (Model 21VH, Intel Core Ultra 核显, Windows 11 Build 26200.10075)。
+- 已实机验证机型：ThinkBook 16 G8+ IPH (Model 21VH, Intel Core Ultra 核显, Windows 11 Build 26200.10075) 与 YOGA Air 14 Ultra (Model 83QK, `oem59.inf` `v3.2.0.16`/`v3.2.0.17`, Windows 11 Build 26300)。
 - 通用兼容设计：
-  - 自动探测本机 `DriverStore` 最新 `lnvprocessmanagement.inf_amd64_*` 目录，不修改 `DriverStore` 原文件。
+  - 自动探测本机 `DriverStore` 最新 `lnvprocessmanagement.inf_amd64_*` 目录，不修改 `DriverStore` 原文件；硬件 ID 锁定采用纯注册表 `DriverDatabase -> Enum` 直读（零 WMI / 零 `Get-PnpDevice` 慢遍历）。
+  - 注册表配置支持跨代布局：`Parameters` 缺失时自动回退至 `Performance\PowerSlider`，并合并 `Parameters` 与 `Performance` 的 `!*.exe` 规则。
   - 对未知新版联想签名 DLL 走系统 `WinVerifyTrust` 离线链验证（仅放行 Lenovo 或 Microsoft Windows Hardware Compatibility Publisher 签名）。
   - CPU 拓扑支持 2 层大小核、3 层 Core Ultra (LP-E / E / P) 以及同构 AMD Ryzen CPU。
 - 功能保留与剔除说明：
-  - 完整保留 `LnvMSRIO.sys` 微过滤队列消费、约 190+ 条 `!*.exe` 应用白名单大小核与 EcoQoS 调度、Fn+Q 与 Vantage PowerSlider / Modern ITS 模式同步、`EnergyDrv` DYTC、`LenovoIPF.dll` / Intel DTT 桥接、`LenovoFouceUI.dll`、`ROOT\WMI` 三路事件订阅、三条命名管道/MS-RPC 协议、零弹窗桌面伴侣 `ThinkBookDES.exe` 及 Intel IGCL 屏幕节能控制。
-  - 为保持纯净无冗余，本项目剔除了原版针对 NVIDIA 独显的 `ZwFileWatch` / `@*.exe` 轮询以及未使用的 `LenovoCamera.dll` / `PresentMon` 包袱；独显笔记本仍可正常使用 NVIDIA 官方驱动与 Fn+Q/CPU/Vantage 调度，但若你依赖原版 `@*.exe` 独显侧策略，请自行评估或随时运行 `Uninstall.bat` 一键恢复。
-  - `MlScenarioWorkerThread` 当前每秒采样 13 路 PDH 负载快照，不在后台强行覆盖 CPU PL1/PL2 瓦数，交由 EC Modern ITS 与 Intel IPF 原生协同以保证长期稳定。
+  - 完整保留 `LnvMSRIO.sys` 微过滤队列消费、约 190+ 条 `!*.exe` 应用白名单大小核与 EcoQoS 调度、Fn+Q 与 Vantage PowerSlider / Modern ITS 模式同步、`EnergyDrv` DYTC、`LenovoIPF.dll` / Intel DTT 事件广播、`LenovoFouceUI.dll`、`ROOT\WMI` 三路事件订阅（缺失的可选类优雅降级）、三条命名管道/MS-RPC 协议、零弹窗桌面伴侣 `ThinkBookDES.exe`、双端内核级退出监听闭环及 Intel IGCL 屏幕节能控制。
+  - 全链路事件驱动零空闲唤醒：剔除了无人消费的 1 Hz 13 路 PDH 轮询、后台 ESIF 功耗温度刷新、30 秒 `CreateProcMonitor` 定时线程、已完成 OOBE 的常驻监听线程，以及伴侣端全局键鼠 Raw Input 订阅、`0xB3` 发送线程、20 秒看门狗和 1 秒切窗盲睡。
+  - 为保持纯净无冗余，本项目同时剔除了原版针对 NVIDIA 独显的 `ZwFileWatch` / `@*.exe` 轮询以及未使用的 `LenovoCamera.dll` / `PresentMon` / `WinMSRIO.dll` 包袱；安装器仅从本机 `DriverStore` 复制实际加载的 3 个签名 DLL（`Lenovo.CertificateValidation.Native.dll`、`LenovoIPF.dll`、`LenovoFouceUI.dll`）。
 
 ### 一键安装、验证与恢复原厂
 
 1. 从 GitHub Releases 下载最新 `FuckLenovoServices-v*-win-x64.zip` 并解压到任意本地目录。
 2. 双击运行 **`Install.bat`**（会自动请求管理员权限）：
    - 自动检查本机是否存在 `LenovoProcessManagement` 与 `LnvMSRIO`；
-   - 安装前强制运行 `--self-test` 自检，失败则立即中止不改动系统；
+   - 安装前强制对双端运行 `--self-test --require-lenovo-host` 自检，失败则立即中止不改动系统；
    - 自动幂等备份原厂服务路径与注册表至 `C:\Program Files\ThinkBookManager\backups\`；
-   - 从本机官方 `DriverStore` 只读复制必要的签名运行库至 `C:\Program Files\ThinkBookManager\Dispatcher\`，部署纯净版 `ThinkBookDispatcher.exe` 与 `ThinkBookDES.exe`；
-   - 切换服务路径并启动，同时写入 `DeviceInstall\Restrictions\DenyDeviceIDs` 硬件 ID 策略防止 Windows Update 静默覆盖回泄漏版本。
+   - 从本机官方 `DriverStore` 只读复制 3 个实际加载的签名运行库（`Lenovo.CertificateValidation.Native.dll`、`LenovoIPF.dll`、`LenovoFouceUI.dll`）至 `C:\Program Files\ThinkBookManager\Dispatcher\`，部署纯净版 `ThinkBookDispatcher.exe` 与 `ThinkBookDES.exe`；
+   - 切换服务路径并启动，通过纯注册表 `DriverDatabase -> Enum` 秒级读取硬件 ID 并写入 `DeviceInstall\Restrictions\DenyDeviceIDs` 策略防止 Windows Update 静默覆盖回泄漏版本。
 3. 验证运行状态（无需管理员）：
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File verify.ps1
@@ -88,6 +89,17 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Versi
 
 所有 C++20 源码均在 `/nologo /std:c++20 /EHsc /O2 /W4 /WX` 下零警告通过编译，全部内核/注册表/COM/PDH/模块/RPC 句柄使用严格 RAII 封装，代码中零 `0x1FFFFF` 全权限打开、零 `TerminateThread`、零 `SetWindowsHookEx`、零 `taskkill`。
 
+### 架构规范与开发索引
+
+以下文档位于源码仓库中，不打包进最终用户的 Release 压缩包：
+
+- [AGENTS.md](AGENTS.md)：构建、自检、打包命令、硬性不变量及隐藏约束读时路由。
+- [specs/spec-msrio.md](specs/spec-msrio.md)：`LnvMSRIO.sys` 微过滤端口、消息结构、环形队列及 `WinMSRIO.dll`（已 `retired`）ABI 规范。
+- [specs/spec-ipf-focus.md](specs/spec-ipf-focus.md)：`LenovoIPF.dll` 事件广播、`LenovoFouceUI.dll` 及已 `retired` 的 PDH 轮询/`CreateProcMonitor`/`Lenovo.Event.dll` 规范。
+- [specs/spec-ipc-des.md](specs/spec-ipc-des.md)：双命名管道、`576a0c` MS-RPC IDL/ACL、常驻验签与双向事件驱动伴侣进程监督规范。
+- [specs/spec-power-policy.md](specs/spec-power-policy.md)：`HandlerEx` 控制码、电源通知、`ROOT\WMI`、`\\.\EnergyDrv` DYTC、跨机型注册表回退、`Policy_*` 位掩码、`!*.exe` 规则与 CPU 拓扑规范。
+- [specs/spec-lnvdes.md](specs/spec-lnvdes.md)：`LNV_DES.exe` 逆向 ABI 与纯净版 `ThinkBookDES.exe` 设计（含多子键回退、IGCL OPST/DPST 与零轮询前台监测）。
+
 ---
 
 ## English
@@ -102,10 +114,22 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Versi
 
 ### Key Highlights
 - Fixes all 5 classes of leaks found in v3.2.0.40 (`ValidateClient` `0x14004E3D0`, `GetParentProcessId` `0x140076E30`, `ZwFileWatch` `0x140079570`, `CheckBackground_AQM`/affinity branches, and `LNV_DES.exe` static leaks).
-- Strict C++20 RAII wrappers (`/W4 /WX`), zero `PROCESS_ALL_ACCESS` (`0x1FFFFF`), zero `TerminateThread`, zero `SetWindowsHookEx`, resident certificate validation cache.
+- Pure event-driven architecture with zero idle timer wakeups: retires unread 1 Hz 13-counter PDH polling (`pdh.dll` removed), background ESIF telemetry refreshes, 30 s `CreateProcMonitor`, post-OOBE watch threads, global Raw Input / `0xB3` storms, 20 s DES watchdog, and 1 s foreground switch sleeps. Adds bidirectional `RegisterWaitForSingleObject` supervision between service and companion to prevent orphaned mutex deadlocks.
+- Cross-model compatibility across ThinkBook 16 G8+ IPH (21VH, `v3.2.0.40`) and YOGA Air 14 Ultra (83QK, `v3.2.0.16`/`v3.2.0.17`) via `Parameters <-> Performance\PowerSlider` registry fallbacks, graceful optional WMI class degradation, and pure-registry `DriverDatabase -> Enum` hardware ID locking in `install.ps1` (zero WMI traversal).
+- Strict C++20 RAII wrappers (`/W4 /WX /GL /LTCG /OPT:REF /OPT:ICF`), zero `PROCESS_ALL_ACCESS` (`0x1FFFFF`), zero `TerminateThread`, zero `SetWindowsHookEx`, resident certificate validation cache.
 - Verified on ThinkBook 16 G8+ IPH (Model 21VH, Win11 Build 26200.10075): 1,000-process stress test drops from `+23` leaked handles (`+8` Process, `+7` Token) and `0.891 s` CPU to `-2` net handles (`0` Process, `0` Token) and `0.125 s` CPU (`-86%`).
-- Zero proprietary Lenovo binaries are redistributed in this repository or its release archives.
-- Portable across 2-tier hybrid Intel, 3-tier Intel Core Ultra (LP-E/E/P), and homogeneous AMD Ryzen CPUs; drops legacy unused NVIDIA dGPU (`@*.exe`) and camera (`LenovoCamera.dll`) polling.
+- Zero proprietary Lenovo binaries are redistributed in this repository or its release archives; `install.ps1` copies only the 3 active signed runtime DLLs from your local `DriverStore`.
+
+### Architecture & ABI Specifications
+
+These documents live in the source repository and are not included in end-user Release archives:
+
+- [AGENTS.md](AGENTS.md): Build, self-test, and packaging commands, hard invariants, and read-time routing for hidden constraints.
+- [specs/spec-msrio.md](specs/spec-msrio.md): `LnvMSRIO.sys` minifilter port, message structs, ring queue, and `WinMSRIO.dll` (`retired`) ABI spec.
+- [specs/spec-ipf-focus.md](specs/spec-ipf-focus.md): `LenovoIPF.dll`, 13 English PDH counters, `LenovoFouceUI.dll`, and `Lenovo.Event.dll` (`retired`) ABI spec.
+- [specs/spec-ipc-des.md](specs/spec-ipc-des.md): Dual named pipes, `576a0c` MS-RPC IDL/ACLs, resident cert validation, and companion launch handshake.
+- [specs/spec-power-policy.md](specs/spec-power-policy.md): `HandlerEx` opcodes, power notifications, `ROOT\WMI`, `\\.\EnergyDrv` DYTC, `Policy_*` bitmasks, `!*.exe` rules, and CPU topology.
+- [specs/spec-lnvdes.md](specs/spec-lnvdes.md): `LNV_DES.exe` reverse-engineered ABI and clean-room `ThinkBookDES.exe` design (IGCL OPST/DPST and Raw Input).
 
 ### License
 [MIT License](LICENSE)

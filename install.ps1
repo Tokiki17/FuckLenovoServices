@@ -92,45 +92,107 @@ function Wait-ServiceState([string]$Name, [string]$Desired, [int]$TimeoutSeconds
     throw "服务 $Name 未在 ${TimeoutSeconds} 秒内进入 $Desired 状态 (当前: $($final.Status))"
 }
 
-function Detect-IdeaHardwareIds {
+function Detect-IdeaHardwareIds([string]$DriverStoreDir = "") {
     $ids = New-Object System.Collections.Generic.List[string]
-    try {
-        $devices = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue)
-        foreach ($dev in $devices) {
-            $inst = [string]$dev.InstanceId
-            $match = ($inst -like "ACPI\IDEA200C*") -or ($inst -like "ACPI\IDEA2011*")
-            if (-not $match) {
+    $idSet = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $candSet = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+    $hklm = [Microsoft.Win32.Registry]::LocalMachine
+
+    $addCandidate = {
+        param([string]$Pair)
+        if ($Pair -and $candSet.Add($Pair)) {
+            $candidates.Add($Pair)
+        }
+    }
+
+    $addPackageDescriptors = {
+        param([string]$PkgName)
+        if ([string]::IsNullOrWhiteSpace($PkgName)) { return }
+        $descKey = $null
+        try {
+            $descKey = $hklm.OpenSubKey("SYSTEM\DriverDatabase\DriverPackages\$PkgName\Descriptors")
+            if (-not $descKey) { return }
+            foreach ($bus in $descKey.GetSubKeyNames()) {
+                $busKey = $null
                 try {
-                    $infProp = Get-PnpDeviceProperty -InstanceId $inst -KeyName "DEVPKEY_Device_DriverInfPath" -ErrorAction SilentlyContinue
-                    if ($infProp -and $infProp.Data) {
-                        $infName = [string]$infProp.Data
-                        $oemInfPath = Join-Path $env:SystemRoot "INF\$infName"
-                        if ($infName -like "oem*.inf" -and (Test-Path $oemInfPath)) {
-                            $head = Get-Content -Path $oemInfPath -TotalCount 60 -ErrorAction SilentlyContinue | Out-String
-                            if ($head -match "LNVProcessManagement") {
-                                $match = $true
-                            }
-                        }
+                    $busKey = $descKey.OpenSubKey($bus)
+                    if (-not $busKey) { continue }
+                    foreach ($devId in $busKey.GetSubKeyNames()) {
+                        & $addCandidate "$bus\$devId"
                     }
-                } catch {
+                } finally {
+                    if ($busKey) { $busKey.Close() }
                 }
             }
-            if ($match) {
+        } catch {
+        } finally {
+            if ($descKey) { $descKey.Close() }
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($DriverStoreDir)) {
+        $leaf = Split-Path -Leaf $DriverStoreDir
+        if ($leaf -like "lnvprocessmanagement.inf_*") {
+            & $addPackageDescriptors $leaf
+        }
+    }
+
+    $svcKey = $null
+    try {
+        $svcKey = $hklm.OpenSubKey("SYSTEM\CurrentControlSet\Services\LenovoProcessManagement")
+        if ($svcKey) {
+            $owners = $svcKey.GetValue("Owners")
+            foreach ($oemInf in @($owners)) {
+                if ([string]::IsNullOrWhiteSpace([string]$oemInf)) { continue }
+                $infKey = $null
                 try {
-                    $hwProp = Get-PnpDeviceProperty -InstanceId $inst -KeyName "DEVPKEY_Device_HardwareIds" -ErrorAction SilentlyContinue
-                    if ($hwProp -and $hwProp.Data) {
-                        foreach ($hwid in @($hwProp.Data)) {
-                            $val = ([string]$hwid).Trim()
-                            if ($val -and (-not $ids.Contains($val))) {
-                                $ids.Add($val)
-                            }
-                        }
+                    $infKey = $hklm.OpenSubKey("SYSTEM\DriverDatabase\DriverInfFiles\$oemInf")
+                    if (-not $infKey) { continue }
+                    $pkgs = $infKey.GetValue("")
+                    if (-not $pkgs) { $pkgs = $infKey.GetValue("Active") }
+                    foreach ($pkg in @($pkgs)) {
+                        & $addPackageDescriptors ([string]$pkg)
                     }
-                } catch {
+                } finally {
+                    if ($infKey) { $infKey.Close() }
                 }
             }
         }
     } catch {
+    } finally {
+        if ($svcKey) { $svcKey.Close() }
+    }
+
+    foreach ($known in @("ACPI\IDEA200C", "ACPI\IDEA2011")) {
+        & $addCandidate $known
+    }
+
+    foreach ($cand in $candidates) {
+        $devEnumKey = $null
+        try {
+            $devEnumKey = $hklm.OpenSubKey("SYSTEM\CurrentControlSet\Enum\$cand")
+            if (-not $devEnumKey) { continue }
+            foreach ($inst in $devEnumKey.GetSubKeyNames()) {
+                $instKey = $null
+                try {
+                    $instKey = $devEnumKey.OpenSubKey($inst)
+                    if (-not $instKey) { continue }
+                    $vals = $instKey.GetValue("HardwareID")
+                    foreach ($v in @($vals)) {
+                        $trimmed = ([string]$v).Trim()
+                        if ($trimmed -and $idSet.Add($trimmed)) {
+                            $ids.Add($trimmed)
+                        }
+                    }
+                } finally {
+                    if ($instKey) { $instKey.Close() }
+                }
+            }
+        } catch {
+        } finally {
+            if ($devEnumKey) { $devEnumKey.Close() }
+        }
     }
 
     if ($ids.Count -eq 0) {
@@ -201,7 +263,7 @@ try {
 
     $desTestLog = Join-Path $env:TEMP "tbm_des_selftest.txt"
     if (Test-Path $desTestLog) { Remove-Item -Force $desTestLog }
-    $desProc = Start-Process -FilePath $builtDes -ArgumentList @("--self-test", "--out", $desTestLog) -Wait -PassThru
+    $desProc = Start-Process -FilePath $builtDes -ArgumentList @("--self-test", "--require-lenovo-host", "--out", $desTestLog) -Wait -PassThru
     if ($desProc.ExitCode -ne 0) {
         if (Test-Path $desTestLog) { Get-Content -Path $desTestLog -Encoding UTF8 | ForEach-Object { Write-Host $_ } }
         throw "ThinkBookDES.exe --self-test 失败 (退出码 $($desProc.ExitCode))，已中止且未改动系统。"
@@ -260,10 +322,12 @@ try {
         $isCandidate = ($t.Name -ieq "LNV_DES.exe") -or ($t.Name -ieq "ThinkBookDES.exe") -or ($p -like "*lnvprocessmanagement.inf_*") -or ($p -like "$InstallRoot*")
         if ($isCandidate) {
             Write-Host "      结束旧进程 PID=$($t.ProcessId) Name=$($t.Name)"
-            Stop-Process -Id $t.ProcessId -Force -ErrorAction SilentlyContinue
+            $pObj = Stop-Process -Id $t.ProcessId -Force -PassThru -ErrorAction SilentlyContinue
+            if ($pObj) {
+                try { [void]$pObj.WaitForExit(3000) } catch { }
+            }
         }
     }
-    if ($staleTargets.Count -gt 0) { Start-Sleep -Seconds 1 }
 
     if ($flt.Status -ne "Running") {
         Start-Service -Name "LnvMSRIO" -ErrorAction SilentlyContinue
@@ -273,18 +337,18 @@ try {
     $companionFiles = @(
         "Lenovo.CertificateValidation.Native.dll",
         "LenovoIPF.dll",
-        "LenovoFouceUI.dll",
-        "Lenovo.Event.dll",
-        "LnvEvtProvider.dll",
-        "WinMSRIO.dll",
-        "PCConfig.xml",
-        "Performance.xml",
-        "ThirdPartyNotices.txt"
+        "LenovoFouceUI.dll"
     )
     foreach ($fname in $companionFiles) {
         $srcFile = Join-Path $driverStoreDir $fname
         if (Test-Path $srcFile) {
             Copy-Item -Path $srcFile -Destination (Join-Path $deployDir $fname) -Force
+        }
+    }
+    foreach ($retiredFile in @("Lenovo.Event.dll", "LnvEvtProvider.dll", "WinMSRIO.dll", "PCConfig.xml", "Performance.xml", "ThirdPartyNotices.txt")) {
+        $retiredPath = Join-Path $deployDir $retiredFile
+        if (Test-Path $retiredPath) {
+            Remove-Item -Path $retiredPath -Force -ErrorAction SilentlyContinue
         }
     }
 
@@ -317,10 +381,24 @@ try {
     Start-Service -Name "LenovoProcessManagement"
     [void](Wait-ServiceState -Name "LenovoProcessManagement" -Desired "Running" -TimeoutSeconds 20)
 
-    Start-Sleep -Seconds 5
-    $liveSvc = Get-Service -Name "LenovoProcessManagement"
-    $liveDisp = Get-Process -Name "ThinkBookDispatcher" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (($liveSvc.Status -ne "Running") -or (-not $liveDisp)) {
+    $isInteractiveSession = ([Diagnostics.Process]::GetCurrentProcess().SessionId -gt 0)
+    $readySw = [Diagnostics.Stopwatch]::StartNew()
+    $liveSvc = $null
+    $liveDisp = $null
+    while ($readySw.ElapsedMilliseconds -lt 2500) {
+        $liveSvc = Get-Service -Name "LenovoProcessManagement"
+        $liveDisp = Get-Process -Name "ThinkBookDispatcher" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (($liveSvc.Status -eq "Running") -and $liveDisp) {
+            if (-not $isInteractiveSession) {
+                break
+            }
+            if (Get-Process -Name "ThinkBookDES" -ErrorAction SilentlyContinue | Select-Object -First 1) {
+                break
+            }
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    if ((-not $liveSvc) -or ($liveSvc.Status -ne "Running") -or (-not $liveDisp)) {
         throw "ThinkBookDispatcher 启动后未保持运行状态，请检查 C:\ProgramData\ThinkBookManager\ThinkBookDispatcher.log"
     }
 
@@ -348,7 +426,7 @@ try {
             }
         }
 
-        $detectedIds = Detect-IdeaHardwareIds
+        $detectedIds = Detect-IdeaHardwareIds -DriverStoreDir $driverStoreDir
         $addedIdsFile = Join-Path $backupDir "installed_deny_ids.json"
         $recorded = New-Object System.Collections.Generic.List[string]
         if (Test-Path $addedIdsFile) {

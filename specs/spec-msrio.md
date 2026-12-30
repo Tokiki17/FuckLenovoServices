@@ -8,7 +8,7 @@ All signatures, offsets, IOCTLs, and behaviors below were verified directly via 
 - `WinMSRIO.dll` (178,920 bytes, ImageBase `0x180000000`, timestamp `2026-08-11 17:09:17`, PDB `D:\3.0-dispatcher\process_management-3.2\x64\Release\WinMSRIO.pdb`)
 - `LNVDispatcherService.exe` (1,463,016 bytes, ImageBase `0x140000000`, timestamp `2026-08-11 17:24:30`, PDB `D:\3.0-dispatcher\process_management-3.2\x64\Release\LNVDispatcherService.pdb`)
 
-Reference snapshots: `logs\phase1c_fltmc.txt`, `backups\LnvMSRIO.reg`, and `backups\LenovoProcessManagement.reg`.
+Reference snapshots (`historical` local capture artifacts, gitignored and not present in a fresh checkout): `logs\phase1c_fltmc.txt`, `backups\LnvMSRIO.reg`, and `backups\LenovoProcessManagement.reg`.
 
 ---
 
@@ -161,7 +161,7 @@ static_assert(sizeof(WrmsrRequest) == 12);
 
 ## 2. LnvMSRIO.sys Minifilter Communication Port & Security
 
-Verified from `LnvMSRIO.sys` `DriverEntry` (`0x140009000` -> `0x140002890`), minifilter init (`0x1400012D0`), callbacks (`0x140001100`, `0x140001290`, `0x140001B00`, `0x140001D20`, `0x140001140`), `logs\phase1c_fltmc.txt`, and `backups\LnvMSRIO.reg`.
+Verified from `LnvMSRIO.sys` `DriverEntry` (`0x140009000` -> `0x140002890`), minifilter init (`0x1400012D0`), callbacks (`0x140001100`, `0x140001290`, `0x140001B00`, `0x140001D20`, `0x140001140`), and `historical` local snapshots `logs\phase1c_fltmc.txt` and `backups\LnvMSRIO.reg` (gitignored).
 
 | Property | Exact Value |
 | --- | --- |
@@ -331,7 +331,7 @@ All TCON calls are disabled/inactive on this 21VH system:
    - `TconGamutGetMode`: `TconInit()`, `TconWriteRead(2, { 0xF0, 0x1D }, 1, &r0)`, `TconWriteRead(2, { 0xF0, 0x1E }, 1, &r1)`, `TconUninit()`.
    - `TconGamutSetMode(mode, flag)`: `TconInit()`, `TconWrite(3, { 0xF0, 0x1D, mode })` for `mode` in `{ 0, 4, 6 }`, `TconWrite(3, { 0xF0, 0x1E, flag ? 1 : 0 })`, `TconUninit()`.
 
-**Bottom line for `ThinkBookDispatcher.exe` Phase 2 on 21VH**: `ThinkBookDispatcher.exe` does **not** need `WinMSRIO.dll`, `\\.\WinMsrDev`, or `\\.\SPBTESTTOOL` at all unless future hardware support adds `Policy_BeyondVisionEnable` or `IOCTL 0x9C4021C0` telemetry. Only `\LnvMiniFilterDriverPort` (`FLTLIB.DLL`) is needed for kernel process create/exit and display-state events.
+**Current status in `ThinkBookDispatcher.exe`:** `\LnvMiniFilterDriverPort` (`FLTLIB.DLL`) is `active` for kernel process create/exit and display-state events (`src/service/msrio_minifilter.cpp`). `WinMSRIO.dll`, `\\.\WinMsrDev`, and `\\.\SPBTESTTOOL` are `retired` in `ThinkBookDispatcher.exe` (neither imported nor loaded, verified by `scripts/build_phase2.ps1`).
 
 ---
 
@@ -351,7 +351,7 @@ All TCON calls are disabled/inactive on this 21VH system:
 3. **Ring queue off-by-one & consumer race (`0x140081481`, `0x140081C26`)**:
    - Producer checks `g_Count > 0xC8` instead of `g_Count >= 0xC8`, overwriting the oldest unconsumed slot when `g_Count == 200` and letting `g_Count` reach `201`.
    - Consumer releases `g_RingCs` and then passes a raw pointer `&g_RingBuf[g_ReadIdx]` into `ProcCreateExitManage` (`0x140081DE0`), allowing the producer to overwrite the entry in-flight under burst load.
-   - **C++20 fix**: copy the entry by value (or use `std::deque<ProcEvent>` / bounded lock-free ring with drop counter and explicit copy-out) while preserving `timestamp100ns` for process-identity keys `(pid, timestamp100ns)`.
+   - **C++20 fix (`active`, `src/service/msrio_minifilter.cpp`):** copies each event by value into a bounded `std::deque<CompactProcCreateEvent>` (136-byte stack node storing `pid`, `parentPid`, and lowercased 64-wchar `stemLower`, skipping the unused 1024-wchar `commandLine` copy) with a drop counter. `tbm::wire::ProcQueueEntry` (`0xA10` B) remains in `src/service/ipc_wire.hpp` solely for ABI assertions.
 4. **Unsafe `TerminateThread` on shutdown (`0x140034CDC`, `0x140034D70`, `0x140034DB5`, `0x140085D08`, `0x140085D64`)**:
    - `ThinkBookDispatcher.exe` must use cooperative stop events / `std::stop_token` and join every worker thread cleanly before exit.
 5. **Bounded `FilterConnectCommunicationPort` retry**:

@@ -64,6 +64,7 @@ private:
     UniqueNullHandle stopEvent_;
     UniqueNullHandle replyEvent_;
     UniqueNullHandle reconnectEvent_;
+    UniqueNullHandle writeEvent_;
 
     std::mutex primaryPipeMutex_;
     UniqueFileHandle primaryPipe_;

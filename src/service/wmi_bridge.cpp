@@ -279,18 +279,36 @@ void WmiBridge::MonitorThread(std::stop_token st) {
     const bool okDisp   = SUCCEEDED(hrDisp);
     const bool okUtil   = SUCCEEDED(hrUtil);
     const bool okStatus = SUCCEEDED(hrStatus);
+    const bool anyOk    = okDisp || okUtil || okStatus;
+
+    auto isOptionalClassAbsent = [](HRESULT hr) noexcept {
+        return hr == WBEM_E_INVALID_CLASS || hr == WBEM_E_NOT_FOUND;
+    };
+    auto logSubFailure = [&](const wchar_t* clsName, HRESULT hr) {
+        if (anyOk && isOptionalClassAbsent(hr)) {
+            log::Write(log::Level::Info, L"wmi", L"Optional WMI class %s not present on this model (hr=0x%08lX)",
+                       clsName, static_cast<unsigned long>(hr));
+        } else {
+            log::Write(log::Level::Warn, L"wmi", L"Subscribe %s failed hr=0x%08lX",
+                       clsName, static_cast<unsigned long>(hr));
+        }
+    };
 
     if (!okDisp) {
-        log::Write(log::Level::Warn, L"wmi", L"Subscribe Lenovo_Dispatcher_Event failed hr=0x%08lX", static_cast<unsigned long>(hrDisp));
+        logSubFailure(L"Lenovo_Dispatcher_Event", hrDisp);
     }
     if (!okUtil) {
-        log::Write(log::Level::Warn, L"wmi", L"Subscribe LENOVO_UTILITY_EVENT failed hr=0x%08lX", static_cast<unsigned long>(hrUtil));
+        logSubFailure(L"LENOVO_UTILITY_EVENT", hrUtil);
     }
     if (!okStatus) {
-        log::Write(log::Level::Warn, L"wmi", L"Subscribe LENOVO_REPORT_STATUS_TO_DISPATCHER_EVENT failed hr=0x%08lX", static_cast<unsigned long>(hrStatus));
+        logSubFailure(L"LENOVO_REPORT_STATUS_TO_DISPATCHER_EVENT", hrStatus);
     }
     log::Write(log::Level::Info, L"wmi", L"Subscriptions disp=%d util=%d status=%d",
                okDisp ? 1 : 0, okUtil ? 1 : 0, okStatus ? 1 : 0);
+
+    if (!anyOk) {
+        return;
+    }
 
     while (!st.stop_requested()) {
         if (::WaitForSingleObject(stopEvent_.get(), INFINITE) == WAIT_OBJECT_0 || st.stop_requested()) {

@@ -204,7 +204,8 @@ bool PipeRpcServers::Start(const policy::PolicyConfig& cfg,
     stopEvent_.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
     replyEvent_.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
     reconnectEvent_.reset(::CreateEventW(nullptr, FALSE, TRUE, nullptr));
-    if (!stopEvent_ || !replyEvent_ || !reconnectEvent_) {
+    writeEvent_.reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!stopEvent_ || !replyEvent_ || !reconnectEvent_ || !writeEvent_) {
         Stop();
         return false;
     }
@@ -250,6 +251,7 @@ void PipeRpcServers::Stop() {
     stopEvent_.reset();
     replyEvent_.reset();
     reconnectEvent_.reset();
+    writeEvent_.reset();
 }
 
 bool PipeRpcServers::StartRpcServer() {
@@ -558,8 +560,13 @@ bool PipeRpcServers::SendPrimaryFrame(std::uint16_t cmd, const void* payload, st
         return false;
     }
 
+    const std::size_t frameSize = sizeof(wire::DispatcherPipeHeader) + static_cast<std::size_t>(payloadLen);
+    if (frameSize > 64u || !writeEvent_) {
+        return false;
+    }
+
     const std::uint8_t seq = NextSeq();
-    std::vector<std::uint8_t> frame(sizeof(wire::DispatcherPipeHeader) + payloadLen);
+    std::array<std::uint8_t, 64> frame{};
     wire::DispatcherPipeHeader hdr{};
     hdr.seq = seq;
     hdr.reserved0 = 0u;
@@ -572,11 +579,6 @@ bool PipeRpcServers::SendPrimaryFrame(std::uint16_t cmd, const void* payload, st
         std::memcpy(frame.data() + sizeof(hdr), payload, payloadLen);
     }
 
-    UniqueNullHandle writeEvent(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!writeEvent) {
-        return false;
-    }
-
     {
         std::lock_guard<std::mutex> rlock(replyMutex_);
         ::ResetEvent(replyEvent_.get());
@@ -587,7 +589,7 @@ bool PipeRpcServers::SendPrimaryFrame(std::uint16_t cmd, const void* payload, st
     }
 
     const bool wrote = WritePipeOverlapped(
-        hPipe, frame.data(), static_cast<DWORD>(frame.size()), writeEvent.get(), stopEvent_.get(), timeoutMs);
+        hPipe, frame.data(), static_cast<DWORD>(frameSize), writeEvent_.get(), stopEvent_.get(), timeoutMs);
     if (!wrote) {
         std::lock_guard<std::mutex> rlock(replyMutex_);
         hasPendingReply_ = false;

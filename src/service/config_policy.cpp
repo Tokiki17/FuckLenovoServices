@@ -44,6 +44,20 @@ bool ReadRegString(HKEY hKey, const wchar_t* name, std::wstring& outValue) {
     return true;
 }
 
+bool ReadDwordFallback(HKEY primary, HKEY secondary, const wchar_t* name, std::uint32_t& outValue) noexcept {
+    if (primary && ReadRegDword(primary, name, outValue)) {
+        return true;
+    }
+    return secondary && ReadRegDword(secondary, name, outValue);
+}
+
+bool ReadStringFallback(HKEY primary, HKEY secondary, const wchar_t* name, std::wstring& outValue) {
+    if (primary && ReadRegString(primary, name, outValue)) {
+        return true;
+    }
+    return secondary && ReadRegString(secondary, name, outValue);
+}
+
 std::vector<std::uint32_t> ParseDelimitedUints(const std::wstring& raw, std::size_t maxCount) {
     std::vector<std::uint32_t> out;
     out.reserve(maxCount);
@@ -351,58 +365,60 @@ bool LoadPolicyConfigReadOnly(PolicyConfig& out) {
     out = PolicyConfig{};
     out.osBuildNumber = GetWindowsBuildNumber();
 
-    bool openedAny = false;
-    {
-        UniqueRegKey params;
-        if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kRegParameters, 0, KEY_READ, params.put()) == ERROR_SUCCESS) {
-            openedAny = true;
-            ReadRegDword(params.get(), L"Policy_DispatcherFunc", out.policyDispatcherFunc);
-            ReadRegDword(params.get(), L"Policy_EnableFunc", out.policyEnableFunc);
-            ReadRegDword(params.get(), L"Policy_NotRuninAC", out.policyNotRuninAC);
-            ReadRegDword(params.get(), L"Policy_DynamicPLx", out.policyDynamicPLx);
-            ReadRegDword(params.get(), L"Policy_ModernITS", out.policyModernITS);
-            ReadRegDword(params.get(), L"Policy_FNSyncPowerMode", out.policyFNSyncPowerMode);
-            ReadRegDword(params.get(), L"Policy_NotifyBIOS", out.policyNotifyBIOS);
-            ReadRegDword(params.get(), L"Policy_PLxSetMode", out.policyPLxSetMode);
-            ReadRegDword(params.get(), L"Policy_BenchWA", out.policyBenchWA);
-            ReadRegDword(params.get(), L"Policy_DisableDCTurbo", out.policyDisableDCTurbo);
-            ReadRegDword(params.get(), L"Policy_DisablePLx", out.policyDisablePLx);
-            ReadRegDword(params.get(), L"Policy_EnableSAGV", out.policyEnableSAGV);
-            ReadRegDword(params.get(), L"Policy_NamedPipe", out.policyNamedPipe);
-            ReadRegDword(params.get(), L"Policy_Send2ServOption", out.policySend2ServOption);
-            ReadRegDword(params.get(), L"Policy_SWOEMV", out.policySWOEMV);
-            ReadRegDword(params.get(), L"Policy_BU", out.policyBU);
-            ReadRegDword(params.get(), L"Project_Version", out.projectVersion);
-            ReadRegDword(params.get(), L"Vantage_DefaultMode", out.vantageDefaultMode);
-            ReadRegDword(params.get(), L"Battery_Prefer", out.batteryPrefer);
-            ReadRegString(params.get(), L"Policy_PowerBucket", out.policyPowerBucketRaw);
-            ReadRegString(params.get(), L"Policy_CPPC", out.policyCppcRaw);
-            ReadRegString(params.get(), L"Policy_CFQC", out.policyCfqcRaw);
-            ReadRegString(params.get(), L"Policy_CFQC1", out.policyCfqc1Raw);
-            EnumAppRulesFromKey(params.get(), out.appRules);
-        }
+    UniqueRegKey params;
+    UniqueRegKey perf;
+    UniqueRegKey slider;
+    ::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kRegParameters, 0, KEY_READ, params.put());
+    ::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kRegPerformance, 0, KEY_READ, perf.put());
+    ::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kRegPowerSlider, 0, KEY_READ, slider.put());
+
+    const bool openedAny = static_cast<bool>(params) || static_cast<bool>(perf) || static_cast<bool>(slider);
+    if (!openedAny) {
+        QueryAiPerfService(out);
+        ParsePolicyArrays(out);
+        DeriveFlags(out);
+        return false;
     }
 
-    {
-        UniqueRegKey perf;
-        if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kRegPerformance, 0, KEY_READ, perf.put()) == ERROR_SUCCESS) {
-            openedAny = true;
-            // Performance subkey adds !XLSmartUI.exe, !benchmark-launcher.exe, etc.
-            EnumAppRulesFromKey(perf.get(), out.appRules);
-        }
-    }
+    // Static policy values: Parameters -> Performance\PowerSlider (supports YOGA packages lacking Parameters).
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_DispatcherFunc", out.policyDispatcherFunc);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_EnableFunc", out.policyEnableFunc);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_NotRuninAC", out.policyNotRuninAC);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_DynamicPLx", out.policyDynamicPLx);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_ModernITS", out.policyModernITS);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_FNSyncPowerMode", out.policyFNSyncPowerMode);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_NotifyBIOS", out.policyNotifyBIOS);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_PLxSetMode", out.policyPLxSetMode);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_BenchWA", out.policyBenchWA);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_DisableDCTurbo", out.policyDisableDCTurbo);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_DisablePLx", out.policyDisablePLx);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_EnableSAGV", out.policyEnableSAGV);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_NamedPipe", out.policyNamedPipe);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_Send2ServOption", out.policySend2ServOption);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_SWOEMV", out.policySWOEMV);
+    ReadDwordFallback(params.get(), slider.get(), L"Policy_BU", out.policyBU);
+    ReadDwordFallback(params.get(), slider.get(), L"Project_Version", out.projectVersion);
+    ReadDwordFallback(params.get(), slider.get(), L"Vantage_DefaultMode", out.vantageDefaultMode);
+    ReadDwordFallback(params.get(), slider.get(), L"Battery_Prefer", out.batteryPrefer);
+    ReadStringFallback(params.get(), slider.get(), L"Policy_PowerBucket", out.policyPowerBucketRaw);
+    ReadStringFallback(params.get(), slider.get(), L"Policy_CPPC", out.policyCppcRaw);
+    ReadStringFallback(params.get(), slider.get(), L"Policy_CFQC", out.policyCfqcRaw);
+    ReadStringFallback(params.get(), slider.get(), L"Policy_CFQC1", out.policyCfqc1Raw);
 
-    {
-        UniqueRegKey slider;
-        if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kRegPowerSlider, 0, KEY_READ, slider.put()) == ERROR_SUCCESS) {
-            openedAny = true;
-            ReadRegDword(slider.get(), L"Policy_EPPTurbo", out.policyEPPTurbo);
-            ReadRegDword(slider.get(), L"ITS_CurrentSetting", out.itsCurrentSetting);
-            ReadRegDword(slider.get(), L"ITS_CurrentSettingV", out.itsCurrentSettingV);
-            ReadRegDword(slider.get(), L"ITS_AutomaticModeSetting", out.itsAutoModeSetting);
-            ReadRegDword(slider.get(), L"ITS_SE_VantageSetting", out.itsSeVantageSetting);
-            ReadRegDword(slider.get(), L"PE_SpecialPowerMode", out.peSpecialPowerMode);
-        }
+    // Dynamic live state values: Performance\PowerSlider -> Parameters.
+    ReadDwordFallback(slider.get(), params.get(), L"Policy_EPPTurbo", out.policyEPPTurbo);
+    ReadDwordFallback(slider.get(), params.get(), L"ITS_CurrentSetting", out.itsCurrentSetting);
+    ReadDwordFallback(slider.get(), params.get(), L"ITS_CurrentSettingV", out.itsCurrentSettingV);
+    ReadDwordFallback(slider.get(), params.get(), L"ITS_AutomaticModeSetting", out.itsAutoModeSetting);
+    ReadDwordFallback(slider.get(), params.get(), L"ITS_SE_VantageSetting", out.itsSeVantageSetting);
+    ReadDwordFallback(slider.get(), params.get(), L"PE_SpecialPowerMode", out.peSpecialPowerMode);
+
+    // Merge !*.exe rules in deterministic order: Parameters first, then Performance overlays.
+    if (params) {
+        EnumAppRulesFromKey(params.get(), out.appRules);
+    }
+    if (perf) {
+        EnumAppRulesFromKey(perf.get(), out.appRules);
     }
 
     QueryAiPerfService(out);

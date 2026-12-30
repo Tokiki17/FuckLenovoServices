@@ -7,7 +7,7 @@
 ## 0. Corrections & Key Discoveries vs. Initial Brief
 
 1. **`Policy_Mouse` is NOT read by `LNV_DES.exe`.** Although `Policy_Mouse = dword:1` exists in 21VH's `Parameters` registry backup, the only occurrence of `mouse` (ASCII or UTF-16LE, case-insensitive) in `LNV_DES.exe` is `"set mouse hook error line:%d"` (`0x140048058`). The mouse/keyboard hooks are installed unconditionally at startup (`0x140012771..0x1400127EB`).
-2. **`Performance\PowerSlider` is NOT read by `LNV_DES.exe`.** Every `RegOpenKeyExW` and `RegCreateKeyW` call targets `HKLM\SYSTEM\CurrentControlSet\Services\LenovoProcessManagement\Parameters` (`0x140047370`, stored in pointer `0x140062068`). The word `"PowerSlider"` appears only inside a legacy log format string (`"LNVdispatcher CreateDWORD in  PowerSlider  %s  0x%x"` at `0x1400484A0`).
+2. **`Performance\PowerSlider` is NOT read by stock `LNV_DES.exe` v3.2.0.40.** On 21VH, every `RegOpenKeyExW` and `RegCreateKeyW` call targets `HKLM\SYSTEM\CurrentControlSet\Services\LenovoProcessManagement\Parameters` (`0x140047370`, stored in pointer `0x140062068`). On YOGA Air 14 Ultra 83QK (`v3.2.0.17`), `Parameters` is absent and all `Policy_*` values live under `Performance\PowerSlider` with `!*.exe` rules under `Performance`. **Clean-room status (`active`, `src/des/foreground_rawinput.cpp`, `src/des/igcl_opst.cpp`):** `LoadDesConfigReadOnly()` opens `Parameters`, `Performance`, and `Performance\PowerSlider` independently (`Policy_*`: `Parameters -> Performance\PowerSlider`; `ITS_CurrentSetting`: `Performance\PowerSlider -> Parameters`; `!*.exe`: merged `Parameters` + `Performance`). Runtime `Policy_EPPTurbo` and `Policy_DPSTPowerLevel` read/write paths fall back from `Parameters` to existing `Performance\PowerSlider` without creating missing subkeys (silently skipping on `ERROR_ACCESS_DENIED`). `ThinkBookDES.exe --self-test` also accepts `--require-lenovo-host` (`install.ps1` passes it) to fail fast if `DispatcherFunc == 0` or expected `!*.exe` rules are empty.
 3. **`LenovoIPF.dll!InitialConnection_LNVDES` is NOT imported or called by `LNV_DES.exe`.** `LNV_DES.exe` statically imports only `LenovoIPF.dll!SendOEMVUpdate` (thunk `0x14001C107`), and `0x14000A8DA` contains a bug storing `ReadReg`'s return code `0` into `g_64828` instead of the `Policy_SWOEMV` value (`3`), making `0x14000CA70` a dead no-op in the stock binary.
 4. **Function map correction:** `0x14000C200..0x14000C8AF` is WASAPI **microphone capture** monitoring (`eCapture = 1`, `IAudioSessionManager2`, control codes `0xB9`/`0xBA`, gated by `Policy_BenchWA & 0x100000`), not `LenovoCamera.dll`. `LenovoCamera.dll` imports (`ConnectCamera`, `DisConnecteCamera`, `RegisterCameraUsage`) sit at thunks `0x14001C0F5..0x14001C101` and are called from `runCameraFunc` (`0x1400108A0`) and shutdown (`0x14001297D`), gated by `Policy_BenchWA & 0x8`.
 5. **Foreground callback map correction:** `0x140009180..0x140009E81` is `GetProcessNameW` (with PID cache map `0x140064CA0`); `0x140009E90..0x14000A2B0` is `GetProcessNameA_Cached` (map `0x140064AF0`, used only for `Policy_DynamicPLxLOG` diagnostic logging); the actual foreground handler `runFGFunc` is `0x1400108E0..0x140012025`, invoked by worker thread `0x140008B90`.
@@ -50,7 +50,7 @@ All reads go through `0x14000BB20(void* out, const char* name, DWORD type)` (`RE
 | --- | --- | --- | --- | --- |
 | `Policy_DynamicPLxLOG` | R | `0x14000A799` | `0x140064AE0` (`== 1`) | Enables verbose foreground mismatch logging (`0x140010A13`) and log writer `0x140016940`. Absent on 21VH (default 0). |
 | `Policy_Dytctest` | R | `0x14000A7C2` | `0x140064AD0`, `0x140064AD4` | Checked **first**; overrides `Policy_DispatcherFunc` if present. Absent on 21VH. |
-| `Policy_DispatcherFunc` | R | `0x14000A7DD` | `0x140064AD0`, `0x140064AD4` | Fallback if `Policy_Dytctest` fails. Bits 12 (`0x1000`) or 23 (`0x800000`) set `0x140064AE4 = 1`. Bit 22 (`0x400000`) sets `0x140064839 = 1`. **21VH: `0x0520D511`** (bit 12 = 0, bit 22 = 1, bit 23 = 0). |
+| `Policy_DispatcherFunc` | R | `0x14000A7DD` | `0x140064AD0`, `0x140064AD4` | Fallback if `Policy_Dytctest` fails. Bits 12 (`0x1000`) or 23 (`0x800000`) set `0x140064AE4 = 1`. Bit 22 (`0x400000`) sets `0x140064839 = 1`. **21VH: `0x0520D511`** (bit 12 = 1, bit 22 = 0, bit 23 = 0). |
 | `Policy_DynamicPLx` | R | `0x14000A846` | `0x14006482C` | Stored and logged only; no other xrefs in `LNV_DES.exe`. **21VH: `0x0C` (12)**. |
 | `Policy_BenchWA` | R | `0x14000A877` | `0x140064824` | Bitmask gating whitelist/camera/audio/priority features (see §1.3). **21VH: `0x8242`**. |
 | `Policy_NamedPipe` | R | `0x14000A89C` | `0x140064880` (`== 1`) | Enables `041978ea` command pipe client thread. **21VH: `1`**. |
@@ -62,7 +62,7 @@ All reads go through `0x14000BB20(void* out, const char* name, DWORD type)` (`RE
 | `Policy_DPSTPowerLevel` | R/W | `0x140012F50` / `0x140012F76` | local in `0x140012DF0` | Saved when `g_64A94 == 0 && curLevel != 0`; read when `itsMode == 0` (defaults to `2` if missing). |
 | `Policy_VBPowerLevel` | R/W | `0x140013609` / `0x140013685` | local in `0x1400133E0` | Excluded AMD Vari-Bright path (`0x1006`). |
 | `Policy_EPPTurbo` | W | `0x14001181F..0x140011923` | `REG_DWORD` | Written by `runFGFunc` when matched in `!*.exe` map (`0x140064C00`) with non-zero nibble `(val >> 24) & 0xF`. |
-| `!*.exe` (`REG_QWORD`, 8 B) | R (enum) | `0x14000B5C0` | map `0x140064C00` | Strips leading `'!'` and trailing `.exe` (4 chars), lowercases via `0x140027600`, inserts `std::map<std::wstring, uint64_t>`. |
+| `!*.exe` (`REG_DWORD`, 4 B on 21VH; stock passes 8 B buffer) | R (enum) | `0x14000B5C0` | map `0x140064C00` | Strips leading `'!'` and trailing `.exe` (4 chars), lowercases via `0x140027600`, inserts `std::map<std::wstring, uint64_t>`. Stock passes an 8-byte zeroed buffer (`cbData = 8`) to `RegEnumValueW` without checking `lpType`; `active` `ThinkBookDES.exe` (`src/des/foreground_rawinput.cpp`) accepts both `REG_DWORD` (4 B) and `REG_QWORD` (8 B). |
 | `$*.exe` (`REG_DWORD`, 4 B) | R (enum) | `0x14000B944` | map `0x140064C90` | Strips leading `'$'` and trailing `.exe`, lowercases, inserts `std::map<std::wstring, uint32_t>`. Never read elsewhere in `LNV_DES.exe`. |
 
 *(Note: `Policy_Mouse` is NOT read. `ITS_CurrentSettingV` is NOT read. `Read_REG_WhiteList` at `0x14000B5C0` allocates a `0x208`-byte name buffer with `cchName = 0x200` chars = `0x400` bytes, a latent buffer-overrun bug in stock code if a value name exceeds 260 chars.)*
@@ -74,9 +74,9 @@ All reads go through `0x14000BB20(void* out, const char* name, DWORD type)` (`RE
 | `0x140064824` | `uint32_t` | `Policy_BenchWA` (`0x14000A890`) | Bit 0 (`0x1`): fallback `0xB2` branch when bit 1 is 0 (`0x140011E9D`).<br>Bit 1 (`0x2`): calls `0x14000B5C0` (`!*.exe`) & enables `0x140011577` (**ON**, `0x8242`).<br>Bit 3 (`0x8`): `LenovoCamera.dll` thread (`0x1400124CF`, `0x140012974`) (**OFF**).<br>Bit 12 (`0x1000`): `SetPriorityClass(0x8000)` boost/rollback (`0x140011A48`) (**OFF**).<br>Bit 20 (`0x100000`): WASAPI mic monitor (`0x140012553`, `0x14001291D`) (**OFF**). |
 | `0x140064834` | `uint32_t` | `Policy_Send2ServOption` (`0x14000A906`) | `1` = MS-RPC `SendWin32Message`, `0` = `ControlService`. **ON (1)**. |
 | `0x140064838` | `uint8_t` | `Policy_EnableSAGV == 1` (`0x14000A93D`) | Allows FG hook at `level == 3` in `0x140004820` and startup `0x14000AA03`. **ON (1)**. |
-| `0x140064839` | `uint8_t` | `Policy_DispatcherFunc` bit 22 (`0x14000A82E`) | Allows FG hook at `level == 1` in `0x14000482D`. **ON (1)** (`0x0520D511 & 0x400000`). Note: startup `0x14000A9BA..0x14000AA45` forgets to check `g_64839 && mode == 1`. |
+| `0x140064839` | `uint8_t` | `Policy_DispatcherFunc` bit 22 (`0x14000A82E`) | Allows FG hook at `level == 1` in `0x14000482D`. **OFF (0)** on 21VH (`0x0520D511 & 0x400000 == 0`). Note: startup `0x14000A9BA..0x14000AA45` forgets to check `g_64839 && mode == 1`. |
 | `0x14006483B` | `uint8_t` | `runFGFunc`: `1` on `L"explorer"` (`0x140011399`), `0` on next FG event (`0x1400109D5`) | Allows mouse/keyboard hook (`0x140010683`) to signal `0x140064850` even when `0x140064AE4 == 0`. |
-| `0x140064AE4` | `uint32_t` | `Policy_DispatcherFunc` bit 12 or bit 23 (`0x14000A81E`) | Enables mouse/keyboard hook unconditionally. **OFF (0)** on 21VH (`0x0520D511` has neither bit 12 nor bit 23). |
+| `0x140064AE4` | `uint32_t` | `Policy_DispatcherFunc` bit 12 or bit 23 (`0x14000A81E`) | Enables mouse/keyboard hook unconditionally. **ON (1)** on 21VH (`0x0520D511 & 0x1000 != 0`; bit 23 = 0). |
 | `0x140064CB0` | `uint32_t` | `0x14000A9CC/AA19/AA45`, `0x140008760/87A1` | Master foreground-hook processing enable flag (checked in `0x14000C0EA`, `0x14000AC43`, `0x140008C25`, `0x14000CBE5`, `0x140011473`). |
 | `0x140064A90` | `uint32_t` | Opcode `0x0001` (`0x1400046AC`) or msg loop exit (`0x140012872`) | Global process-exit flag polled by worker threads. |
 | `0x140064886` | `uint8_t` | `0x140008788`, `0x14000A9DF`; cleared `0x1400111F1` | Forces next `runFGFunc` to evaluate current `GetForegroundWindow()` PID even if unchanged. |
@@ -159,6 +159,8 @@ bool VerifyParentIsThinkBookDispatcher() {
 ```
 
 *(Optionally also verify `expectedPath` and `parent` start time precedes self start time to harden against PID reuse.)*
+
+**Clean-room parent-exit supervision (`active`, `src/des/des_raii.hpp`, `src/des/des_main.cpp`):** `VerifyParentIsThinkBookDispatcher` requests `PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE` (with `PROCESS_QUERY_LIMITED_INFORMATION` `fallback`) and returns the verified handle to `wmain`, which attaches `RegisterWaitForSingleObject(..., WT_EXECUTEONLYONCE)` (`UniqueWaitHandle`). If parent `ThinkBookDispatcher.exe` terminates unexpectedly, `ThinkBookDES.exe` immediately signals `stop_event` and posts `WM_CLOSE` to release `LenovoPPM.Mutex_123edc` without orphaned polling deadlocks. `parentWait.reset()` (`UnregisterWaitEx(..., INVALID_HANDLE_VALUE)`) runs before destroying wait context, IPC client, or foreground controller.
 
 ---
 
@@ -357,7 +359,7 @@ All opcodes execute in `CDispatchCommand::ExecuteCommand` (`0x140004660`), retur
      - Contains `"Progman"` -> skips minimizing, **loops back immediately**.
      - Contains `"W"` -> skips minimizing, **loops back immediately**.
   5. Otherwise calls `PostMessageW(hwnd, WM_SYSCOMMAND /*0x112*/, SC_MINIMIZE /*0xF020*/, 0)`, increments `0x140064E00`, inserts `(counter, hwnd)` into map `0x140064E30` (never read), and loops back.
-- **Clean-room bug fix:** Do **not** reproduce the unthrottled `"W"`/`"Progman"` spin loop; use a bounded iteration cap (or `EnumWindows` / `IShellDispatch4::MinimizeAll`) if minimizing windows, skipping `"Shell_TrayWnd"`, `"Shell_SecondaryTrayWnd"`, and `"Progman"` cleanly.
+- **Clean-room status (`active`):** `HandleMiniWinCommand` (`src/des/display_ipf_ops.cpp`) replaces the unthrottled `"W"`/`"Progman"` spin loop with a single `EnumWindows` pass (hard cap 128 visible top-level minimizable windows, skipping `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, `Progman`, and `WorkerW`) posting `WM_SYSCOMMAND` / `SC_MINIMIZE`.
 
 ### 3.2 Opcode `0x1004` — Foreground Hook Gate (`0x1400047F9..0x14000485D`, `0x140008750`)
 
@@ -386,6 +388,7 @@ All opcodes execute in `CDispatchCommand::ExecuteCommand` (`0x140004660`), retur
 - Branch B (`p1 <= 1000`):
   - Calls `0x14000CA70((uint8_t)p0, (uint8_t)p1)`: if `g_64828 != 0`, tail-jumps to `LenovoIPF.dll!SendOEMVUpdate(uint8_t id, uint8_t value)`. Returns `iRet == 0`.
   - **Stock bug:** `0x14000A8DA` stores `0` into `g_64828`, so Branch B never calls `SendOEMVUpdate` in stock `LNV_DES.exe`. (`InitialConnection_LNVDES` is also absent from `LNV_DES.exe` imports.)
+  - **Clean-room status (`active`):** `HandleSwOemvCommand` (`src/des/display_ipf_ops.cpp`) executes Branch A (`p1 > 1000`) via `ChangeDisplaySettingsW` and treats Branch B (`p1 <= 1000`) as a clean no-op. `LenovoIPF.dll` import is `retired` in `ThinkBookDES.exe` (enforced by `--self-test` PE import check); service-side `IpfPdhEngine` owns all live ESIF `SendOEMVUpdate` calls.
 
 ### 3.4 Opcode `0x1007` — `RemoveExitPid` (`0x14000BE30..0x14000BF14`)
 
@@ -398,11 +401,11 @@ All opcodes execute in `CDispatchCommand::ExecuteCommand` (`0x140004660`), retur
 - Wire length: 8 bytes (`payload_len = 0`).
 - Calls `SetEvent(this->stopEvent /*+0x08*/)`, sets `g_64A90 = 1`, posts `PostMessageW(this->hwnd /*+0x10*/, WM_QUIT /*0x12*/, 0, 0)`. Returns `1` (`status = 0`).
 
-### 3.6 Excluded / Dead Paths on Intel 21VH
+### 3.6 Retired / Dead Paths on Intel 21VH
 
-- **Opcode `0x1006` (`VB`, `0x1400133E0..0x14001383E`):** AMD Vari-Bright via `0x140001BB0` (`LoadLibrary` of `L"amdadlx64.dll"`, resolves `ADLXQueryFullVersion`, `ADLXQueryVersion`, `ADLXInitializeWithCallerAdl`, `ADLXInitializeWithIncompatibleDriver`, `ADLXInitialize`, `ADLXTerminate`). Excluded on Intel 21VH: handler returns `1` (`status = 0`) no-op.
-- **`LenovoCamera.dll` (`0x1400108A0`, `0x14000FDC0`, thunks `0x14001C0F5..0x14001C101`):** Gated by `Policy_BenchWA & 0x8` (`0` on 21VH `0x8242`). Excluded/dead.
-- **WASAPI mic monitor (`0x140010710`, `0x14000C200..0x14000C8AF`):** Gated by `Policy_BenchWA & 0x100000` (`0` on 21VH `0x8242`). Excluded/dead. (Also `$*.exe` map `0x140064C90` is populated by `0x14000B5C0` but never queried.)
+- **Opcode `0x1006` (`VB`, `0x1400133E0..0x14001383E`):** AMD Vari-Bright via `0x140001BB0` (`LoadLibrary` of `L"amdadlx64.dll"`, resolves `ADLXQueryFullVersion`, `ADLXQueryVersion`, `ADLXInitializeWithCallerAdl`, `ADLXInitializeWithIncompatibleDriver`, `ADLXInitialize`, `ADLXTerminate`). `retired` in `ThinkBookDES.exe`: handler returns `1` (`status = 0`) no-op.
+- **`LenovoCamera.dll` (`0x1400108A0`, `0x14000FDC0`, thunks `0x14001C0F5..0x14001C101`):** Gated by `Policy_BenchWA & 0x8` (`0` on 21VH `0x8242`). `retired` in `ThinkBookDES.exe`.
+- **WASAPI mic monitor (`0x140010710`, `0x14000C200..0x14000C8AF`):** Gated by `Policy_BenchWA & 0x100000` (`0` on 21VH `0x8242`). `retired` in `ThinkBookDES.exe`. (Also `$*.exe` map `0x140064C90` is populated by `0x14000B5C0` but never queried.)
 
 ---
 
@@ -497,9 +500,11 @@ Stock `0x140010660(int nCode, WPARAM wParam, LPARAM lParam)`:
 - Thread `0x14000ABF0`: waits `INFINITE` on `g_64850`; if `g_64CB0 != 0`, sends `0xB3` (RPC `flag = 3`, `size = 0`, `data = &0x14006484C`) via `0x1400152F0` under CS `0x140064B28` (or `ControlService(0xB3)` fallback), then calls `ResetEvent(g_64850)`.
 - **Exact bug at `0x1400106B8`:** `mov rcx, qword ptr [0000000140064890h]; jmp CallNextHookEx`. It **always** passes the mouse hook handle `0x140064890` to `CallNextHookEx`, even when invoked as the keyboard hook (`0x140064898`).
 
-### 4.6 Clean C++20 Replacement: `HWND_MESSAGE` + `RegisterRawInputDevices` (`RIDEV_INPUTSINK`)
+### 4.6 Clean C++20 Replacement & Current `retired` Status
 
-Eliminates `WH_MOUSE_LL` and `WH_KEYBOARD_LL` completely (zero cross-process input hook stalls, zero `LowLevelHooksTimeout` drops, zero hook-handle bug):
+The Raw Input prototype below eliminates `WH_MOUSE_LL` and `WH_KEYBOARD_LL` completely (zero cross-process input hook stalls, zero `LowLevelHooksTimeout` drops, zero hook-handle bug).
+
+**Clean-room status (`retired`, `src/des/foreground_rawinput.cpp`):** Global Raw Input (`WM_INPUT` / `RegisterRawInputDevices` `RIDEV_INPUTSINK`), the `0xB3` / RPC `flag = 3` activity sender thread, and the 20 s `WatchdogThreadProc` are `retired` in `ThinkBookDES.exe` because the service no longer consumes background input-activity telemetry. Only the `HWND_MESSAGE` window (for `WINEVENT_OUTOFCONTEXT` delivery and `WM_CLOSE` shutdown) and `EVENT_SYSTEM_FOREGROUND` worker remain `active`. Foreground mismatch handling uses live `GetForegroundWindow()` with zero delay (or a single 60 ms event-interruptible wait when `fgPid == 0`); UWP `applicationframehost` resolves `EnumChildWindows` immediately on warm switches, with bounded interruptible retries (`80 ms`, `220 ms`) only for cold launches.
 
 ```cpp
 #include <windows.h>
@@ -587,4 +592,4 @@ private:
 };
 ```
 
-*(Note: call `DefWindowProcW(hwnd, msg, wParam, lParam)` after `OnWmInput` returns for `WM_INPUT` cleanup as required by Win32 Raw Input documentation. Use a `std::jthread` + stop-event + `PostMessageW(hwnd, WM_QUIT, 0, 0)` for graceful shutdown with zero `TerminateThread` calls.)*
+*(Note: call `DefWindowProcW(hwnd, msg, wParam, lParam)` after `OnWmInput` returns for `WM_INPUT` cleanup as required by Win32 Raw Input documentation. The snippet above is kept as `historical` / `retired` reference; the `active` `ForegroundRawInputController` in `src/des/foreground_rawinput.cpp` runs strictly on `EVENT_SYSTEM_FOREGROUND` with zero polling threads, zero Raw Input subscriptions, and `PostMessageW(hwnd, WM_CLOSE, 0, 0)` graceful shutdown.)*

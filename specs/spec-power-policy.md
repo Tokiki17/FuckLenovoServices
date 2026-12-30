@@ -2,20 +2,21 @@
 
 > Read-only ABI reverse-engineering specification for clean-room C++20 reimplementation of `LenovoProcessManagement` (`ThinkBookDispatcher.exe`, running as `NT AUTHORITY\SYSTEM`) on ThinkBook 14/16 Gen 7+ Intel 21VH.
 >
-> All virtual addresses (VAs) use default PE32+ `ImageBase = 0x140000000`. All GUIDs, bitfields, opcodes, WMI names, `VARIANT` types, IOCTLs, and counts were verified directly against `dumpbin.exe` output, `backups\LenovoProcessManagement.reg`, `logs\phase1c_powerslider_live.txt`, and `logs\phase1c_wmi_classes.json`.
+> All virtual addresses (VAs) use default PE32+ `ImageBase = 0x140000000`. All GUIDs, bitfields, opcodes, WMI names, `VARIANT` types, IOCTLs, and counts were verified directly against `dumpbin.exe` output and `historical` local capture snapshots (`backups\LenovoProcessManagement.reg`, `logs\phase1c_powerslider_live.txt`, `logs\phase1c_wmi_classes.json`; gitignored and not present in a fresh checkout).
 
 ## 0. Target Binary & Reference Data
 
 - **Primary binary (read-only):** `C:\Windows\System32\DriverStore\FileRepository\lnvprocessmanagement.inf_amd64_285e84d94c708ecb\LNVDispatcherService.exe` (1,463,016 bytes, PE32+ x64, `ImageBase = 0x140000000`, timestamp `2026-08-11 17:24:30`, PDB `D:\3.0-dispatcher\process_management-3.2\x64\Release\LNVDispatcherService.pdb`).
 - **SHA-256 (per `spec-ipc-des.md`):** full-file `99B65F9CC8AB2BC31B048C92865E3FFE2306356761C364794D60ABEABB503DF1`, Authenticode-stripped `8AD4346F5AA1BCB774E50060BBE2DDA6B8E426E10B042C8C5CE9968D4A6428BB`.
-- **Reference snapshots:**
+- **Reference snapshots (`historical` local capture artifacts, gitignored):**
   - `backups\LenovoProcessManagement.reg` (UTF-16LE, 4 keys: Root 11, `Parameters` 359, `Performance` 315, `Performance\PowerSlider` 64)
   - `logs\phase1c_powerslider_live.txt` (64 live values matching backup `Performance\PowerSlider`)
   - `logs\phase1c_wmi_classes.json` (65 `ROOT\WMI` `LENOVO_*` / `Lenovo_*` CIM classes present on 21VH)
 - **Peer specs (cross-references):**
-  - `specs\spec-msrio.md` — `WinMSRIO.dll` / `LnvMSRIO.sys` (`\LnvMiniFilterDriverPort`, `\\.\WinMsrDev`, 21VH uses `InitializeMSRIO`, `NotifyPlatformInfo`, `DeinitializeMSRIO`)
-  - `specs\spec-ipf-focus.md` — `LenovoIPF.dll`, `LenovoFouceUI.dll`, `Lenovo.Event.dll` (PresentMon stubbed out in `LNVDispatcherService.exe`), `Policy_DynamicPLx`, `Policy_PowerBucket`
-  - `specs\spec-ipc-des.md` — `041978ea` / `576a0c` / `77320edf` / `435a78be` pipes, `ValidateAssembly`, `LaunchLenovoPPM` (`0x14007C2F0`), `LNV_DES.exe` parent-path check
+  - [spec-msrio.md](spec-msrio.md) — `WinMSRIO.dll` / `LnvMSRIO.sys` (`\LnvMiniFilterDriverPort`, `\\.\WinMsrDev`; `WinMSRIO.dll` is `retired` in `ThinkBookDispatcher.exe`)
+  - [spec-ipf-focus.md](spec-ipf-focus.md) — `LenovoIPF.dll`, `LenovoFouceUI.dll`, `Lenovo.Event.dll` (`retired`), `Policy_DynamicPLx`, `Policy_PowerBucket`
+  - [spec-ipc-des.md](spec-ipc-des.md) — `041978ea` / `576a0c` / `77320edf` / `435a78be` pipes, `ValidateAssembly`, `LaunchLenovoPPM` (`0x14007C2F0`), `LNV_DES.exe` parent-path check
+  - [spec-lnvdes.md](spec-lnvdes.md) — `LNV_DES.exe` ABI specification and clean-room `ThinkBookDES.exe` design
 
 ---
 
@@ -157,6 +158,8 @@ Decoded from the two-level jump table `0x1400875EC[dwOpcode - 1] -> 0x14008757C[
 
 Connects via `CoCreateInstance(CLSID_WbemLocator {4590F811-1D3A-11D0-891F-00AA004B2E24}, ..., IID_IWbemLocator {DC12A687-737F-11CF-884D-00AA004B2E24})` to namespace `ROOT\WMI` (`0x1401053C0`) with `CoSetProxyBlanket`.
 
+**Clean-room status (`active`, `src/service/wmi_bridge.cpp`):** `ServiceMain` initializes process COM security with `CoInitializeSecurity`; `WmiBridge` subscribes asynchronously to `Lenovo_Dispatcher_Event`, `LENOVO_UTILITY_EVENT`, and `LENOVO_REPORT_STATUS_TO_DISPATCHER_EVENT`, and cancels every active sink via `IWbemServices::CancelAsyncCall` on teardown. When an optional class returns `WBEM_E_INVALID_CLASS` (`0x80041010`) or `WBEM_E_NOT_FOUND` (`0x80041002`) and at least one sibling subscription succeeds (e.g., YOGA Air 14 Ultra 83QK lacks `Lenovo_Dispatcher_Event` while exposing `util=1` and `status=1`), `WmiBridge` logs at `[INFO]` instead of `[WARN]`; if all three fail, `MonitorThread` logs `[WARN]` and exits without idling a thread or COM connection.
+
 **Exact WQL event subscriptions:**
 1. `select * from Lenovo_Dispatcher_Event` (`0x1401053F0`)
 2. `select * from LENOVO_UTILITY_EVENT` (`0x140105458`)
@@ -191,7 +194,7 @@ Connects via `CoCreateInstance(CLSID_WbemLocator {4590F811-1D3A-11D0-891F-00AA00
 
 ### 2.3 DYTC Interface (`\\.\EnergyDrv`) and Mode Mapping
 
-All DYTC calls go through helper `0x1400096B0` (using `DeviceIoControl` with `ioctl = [this+0x70]`, 4-byte input, 4-byte output):
+All DYTC calls go through helper `0x1400096B0` (using `DeviceIoControl` with `ioctl = [this+0x70]`, 4-byte input, 4-byte output). In `active` `ThinkBookDispatcher.exe` (`src/service/power_dytc_its.hpp`), the verified IOCTL constant is `kEnergyDrvDytcIoctl = 0x8310213Cu`:
 
 | Function VA | DYTC Command Word | Meaning |
 | --- | --- | --- |
@@ -250,6 +253,8 @@ Waits on event `0x1401CBEA0` (created in `ServiceMain`), resets it, locks CS `0x
 ### 3.4 `0x1400817B0` — OOBE Watch (NOT ITS Sync)
 
 Monitors `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE` value `L"DefaultAccountAction"` via `RegNotifyChangeKeyValue`.
+
+- **Clean-room status (`active`, `src/service/power_dytc_its.cpp`):** `PowerDytcIts::Start` probes `DefaultAccountAction` once synchronously at startup and spawns `OobeWatchThread` only if OOBE is currently active (`status != 0 && status != 2`). Once `DefaultAccountAction` reaches `0` or `2`, the thread exits cleanly instead of staying resident.
 
 - **OOBE finished** (`status == 0` or `2`): clears `0x1401CCA08 = 0`, restores `0x1401CC624 = [0x1401CC628]`, calls `0x140043860`.
 - **OOBE active:** calls `0x14001EB30` + `UpdateITSbyPowerMode` (`0x14003F360`), sets `0x1401CCA08 = 1`, forces `0x1401CC624 = 6`, zeroes `0x1401CC618` and `0x1401CC61C`, copies `[0x1401CD594]` -> `0x1401CCF30/34` and `[0x1401CD59C]` -> `0x1401CCF38/3C`, calls `0x14003C7D0`.
@@ -385,9 +390,9 @@ Bits set in `0x00100540`: **`[6, 8, 10, 20]`**.
 | `Policy_GPUOCStatus` | `0` | GPU OC status | **EXCLUDED (Phase 2 — NVIDIA/dGPU)** |
 | `Policy_EnableDGPUPlug_Flag` | *(absent)* | `0x14007CEB5` / `0x14007D4E0` | **EXCLUDED (Phase 2 — NVIDIA/dGPU)** |
 
-### 4.4 Explicit Phase 2 Exclusions for Intel-Only 21VH
+### 4.4 Retired Paths in `ThinkBookDispatcher.exe`
 
-Do **not** implement the following legacy/dGPU/unrelated paths in Phase 2:
+The following legacy, dGPU, and unrelated paths are `retired` in `ThinkBookDispatcher.exe` (not implemented):
 
 - **NVIDIA / dGPU / NVAPI / nvlddmkm / nvml:** `AtExe_84360` (`0x140084360`, NVAPI GPU enumeration & `@<app>.exe` QWORD write-back), `Policy_DispatcherFunc` bit 30 (`_Policy_EnableDGPUPlug`), `Policy_EnableDGPUPlug_Flag`, `Policy_DGPUAPI`, `Policy_DGPUControlMode`, `Policy_GPUOCStatus`, `HandlerEx` opcodes `0xBD`/`0xBE`/`0xBF`/`0xC3` (`Vantage_GPUMode`), `LENOVO_IGPUMODE_HDMI_METHOD`/`_EVENT` (`0x140078AB0`), `@*.exe` `0x00001000` dGPU monitor tracking & `0x00002000` active dGPU flag.
 - **Camera opcodes:** `HandlerEx` `0xB7` (`SERVICE_CONTROL_OEM_Camera_Using`) and `0xB8` (`SERVICE_CONTROL_OEM_Camera_NotUsing`).
@@ -503,6 +508,7 @@ Triggered **solely** from `ProcCreateExitManage` (`0x140084111..0x140084136`) wh
      - Else: adds bit `1u << idx` to `LitteleCore` (`0x140150488`) *(vendor typo preserved)*.
   3. Loops `i = 31` down to `0` (`0x14000F4FF..0x14000F5FA`): collects the highest 2 logical CPUs present in `LitteleCore` (with `i < count`) into `MaskLast2LitteleCoreMask` (`0x14015048C`).
   4. Logs `"LitteleCore 0x%x,BigCoreMask 0x%x,MaskLast2LitteleCoreMask 0x%x"`.
+- **Clean-room status (`active`, `src/service/config_policy.cpp`):** `DetectHybridCpuTopology()` scans Group 0 `RelationProcessorCore` `EfficiencyClass` values (`minEff`..`maxEff`). Homogeneous CPUs (`minEff == maxEff`, e.g., AMD Ryzen) set `isHybrid = false` and `bigCoreMask = allGroup0Mask`. Both 2-tier Intel (P/E) and 3-tier Intel Core Ultra (LP-E/E/P) assign `eff == maxEff` to `bigCoreMask` and `eff < maxEff` to `littleCoreMask`, picking the highest 2 logical CPUs in `littleCoreMask` for `last2LittleCoreMask`.
 - **`ms-teams` / `msedge` affinity pin (`0x1400826F1..0x140082955`):**
   - Path A: if `Policy_EnableFunc` bit 21 (`0x200000`) && `platformId == 0x35` && `!0x1401CC0AA` && `!0x1401CC569`, calls `0x14000F2A0(pid, LitteleCoreMask)`.
   - Path B: if `0x1401CD604 == 1` && `platformId == 1`, calls `0x14000F2A0(pid, LitteleCoreMask)`.
@@ -514,7 +520,7 @@ Triggered **solely** from `ProcCreateExitManage` (`0x140084111..0x140084136`) wh
 
 ### 5.5 Registry Subkey Diff: `Parameters` vs `Performance` vs `Performance\PowerSlider`
 
-Verified counts from `backups\LenovoProcessManagement.reg`:
+Verified counts from `historical` local capture snapshot `backups\LenovoProcessManagement.reg` (gitignored):
 
 | Subkey | Total Values | Non-exe Keys | `!*.exe` | `@*.exe` |
 | --- | ---: | ---: | ---: | ---: |
@@ -526,3 +532,7 @@ Verified counts from `backups\LenovoProcessManagement.reg`:
 - **4 shared keys with different values:** `ITS_AutomaticModeSetting` (`4` vs `7`), `ITS_FanMode` (`4` vs `2`), `PowerSlider` (`2` vs `4`), `Project_Version` (`0x6F` vs `0x6D`).
 - **3 `Parameters`-only keys (absent from `PowerSlider`):** `CurrentVersion = 0xC80`, `Policy_BU = 3`, `Policy_DGPUControlMode = 1`.
 - **20 `PowerSlider`-only keys (absent from `Parameters`):** `AIGC_Priority = 2`, `ITS_CurrentSetting = 0`, `ITS_CurrentSettingV = 0`, `ITS_HW_Capability = 0x10`, `ITS_SE_AutoModeCapability = 5`, `ITS_SE_CurrentScenario = 0`, `ITS_SE_HWCapability = 0x30`, `ITS_SE_Scenario_0..6 = 0` (7 keys), `ITS_SE_VantageSetting = 1`, `ITS_UserNits = 0x64`, `PE_SpecialPowerMode = 0`, `Policy_EPPTurbo = 0x15045F5F`, `Vantage_GPUMode = 3`, `Version = 0x2001`.
+
+**Cross-generation registry layout (`YOGA Air 14 Ultra 83QK`, `oem59.inf` `v3.2.0.16`/`v3.2.0.17`):**
+- Unlike ThinkBook 21VH (`v3.2.0.40`), the YOGA package has **no** `Parameters` subkey: 189 `!*.exe` rules reside under `Performance`, and all `Policy_*` settings (`Policy_DispatcherFunc = 0x0470D511`, `Policy_BenchWA = 0x8242`, `Policy_PowerBucket`, `Policy_CPPC`, `Policy_CFQC`, `Policy_CFQC1`, `Policy_LONGTurbo = 0`, etc.) plus live `ITS_*` state reside under `Performance\PowerSlider`.
+- **Clean-room precedence (`active`, `src/service/config_policy.cpp`):** `LoadPolicyConfigReadOnly` opens `Parameters`, `Performance`, and `Performance\PowerSlider` independently: static `Policy_*` DWORDs/strings read `Parameters -> Performance\PowerSlider`, live dynamic keys (`Policy_EPPTurbo`, `ITS_CurrentSetting`, `ITS_CurrentSettingV`, `ITS_AutomaticModeSetting`, `ITS_SE_VantageSetting`, `PE_SpecialPowerMode`) read `Performance\PowerSlider -> Parameters`, and `!*.exe` rules merge `Parameters` followed by `Performance`.

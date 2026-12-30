@@ -2,11 +2,8 @@
 #include "cert_validator.hpp"
 #include "logging.hpp"
 
-#include <pdhmsg.h>
-
-#include <algorithm>
 #include <array>
-#include <vector>
+#include <utility>
 
 namespace tbm {
 
@@ -17,25 +14,6 @@ constexpr const wchar_t* kIpfDllName = L"LenovoIPF.dll";
 constexpr std::int32_t kEsifErrInvalidHandle = 0x3EC;
 constexpr std::int32_t kEsifErrCallbackNull  = 0x578;
 constexpr std::int32_t kEsifErrParamNull     = 0x8FC;
-
-// Exact 13 English PDH counter paths from spec-ipf-focus.md Section 2.3.
-constexpr const wchar_t* kPdhCounterPaths[13] = {
-    L"\\Processor Information(_Total)\\% Processor Utility",
-    L"\\Processor Information(_Total)\\Processor Frequency",
-    L"\\Processor Information(_Total)\\% Processor Performance",
-    L"\\GPU Engine(*)\\Utilization Percentage",
-    L"\\GPU Adapter Memory(*)\\Dedicated Usage",
-    L"\\GPU Adapter Memory(*)\\Total Committed",
-    L"\\GPU Adapter Memory(*)\\Shared Usage",
-    L"\\Energy Meter(*)\\Power",
-    L"\\User Input Delay per Session(*)\\Max Input Delay",
-    L"\\PhysicalDisk(_Total)\\Avg. Disk sec/Read",
-    L"\\PhysicalDisk(_Total)\\Avg. Disk sec/Write",
-    L"\\PhysicalDisk(_Total)\\% Disk Time",
-    L"\\PhysicalDisk(_Total)\\Disk Bytes/sec",
-};
-
-std::atomic<IpfPdhEngine*> g_activeIpfInstance{nullptr};
 
 bool IsReconnectableEsifError(std::int32_t rc) noexcept {
     return rc == kEsifErrCallbackNull || rc == kEsifErrParamNull || rc == kEsifErrInvalidHandle;
@@ -48,14 +26,7 @@ IpfPdhEngine::~IpfPdhEngine() {
 }
 
 void __cdecl IpfPdhEngine::StaticIpfCallback(std::int32_t eventId, std::int32_t value) {
-    IpfPdhEngine* self = g_activeIpfInstance.load(std::memory_order_acquire);
-    if (!self) {
-        return;
-    }
     log::Write(log::Level::Info, L"ipf", L"ESIF event id=0x%X val=%d", eventId, value);
-    if (eventId == 0x10 || eventId == 0x6B || eventId == 0xAE) {
-        self->RequestTelemetryRefresh();
-    }
 }
 
 bool IpfPdhEngine::LoadAndConnectIpf() {
@@ -83,8 +54,6 @@ bool IpfPdhEngine::LoadAndConnectIpf() {
         fnRestoreDefaultPlx_ = reinterpret_cast<FnRestoreDefaultPLX>(::GetProcAddress(mod.get(), "RestoreDefaultPLX"));
         fnUpdatePl4_         = reinterpret_cast<FnUpdtePowerLevel4>(::GetProcAddress(mod.get(), "UpdtePowerLevel4"));
         fnUpdatePlNoTau_     = reinterpret_cast<FnUpdtePowerLevelNoTAU>(::GetProcAddress(mod.get(), "UpdtePowerLevelNoTAU"));
-        fnGetSysPower_       = reinterpret_cast<FnGetSystemPowerValue>(::GetProcAddress(mod.get(), "GetSystemPowerValue"));
-        fnGetCpuTemp_        = reinterpret_cast<FnGetCpuTempValue>(::GetProcAddress(mod.get(), "GetCpuTempValue"));
         if (!fnSetCallback_ || !fnCheckConn_ || !fnDisconnect_ || !fnInitConn_ || !fnSendOemvUpdate_) {
             log::Write(log::Level::Error, L"ipf", L"Missing required exports in %s", path.c_str());
             return false;
@@ -92,7 +61,6 @@ bool IpfPdhEngine::LoadAndConnectIpf() {
         ipfDll_ = std::move(mod);
     }
 
-    g_activeIpfInstance.store(this, std::memory_order_release);
     // Callback MUST be registered before InitialConnection().
     fnSetCallback_(&IpfPdhEngine::StaticIpfCallback);
 
@@ -104,11 +72,8 @@ bool IpfPdhEngine::LoadAndConnectIpf() {
     }
 
     std::uint32_t baseline[3]{};
-    if (fnGetDefaultPlx_ && fnGetDefaultPlx_(baseline) == 0) {
-        std::lock_guard<std::mutex> slock(snapMutex_);
-        snapshot_.baselinePl[0] = baseline[0];
-        snapshot_.baselinePl[1] = baseline[1];
-        snapshot_.baselinePl[2] = baseline[2];
+    if (fnGetDefaultPlx_) {
+        (void)fnGetDefaultPlx_(baseline);
     }
 
     const std::int32_t status = fnCheckConn_();
@@ -132,7 +97,6 @@ void IpfPdhEngine::DisconnectAndUnloadIpf() {
             fnSetCallback_(nullptr);
         }
     }
-    g_activeIpfInstance.store(nullptr, std::memory_order_release);
     ipfConnected_ = false;
     fnSetCallback_ = nullptr;
     fnCheckConn_ = nullptr;
@@ -143,8 +107,6 @@ void IpfPdhEngine::DisconnectAndUnloadIpf() {
     fnRestoreDefaultPlx_ = nullptr;
     fnUpdatePl4_ = nullptr;
     fnUpdatePlNoTau_ = nullptr;
-    fnGetSysPower_ = nullptr;
-    fnGetCpuTemp_ = nullptr;
     ipfDll_.reset();
 }
 
@@ -175,96 +137,6 @@ bool IpfPdhEngine::SendOemVarWithRetry(std::uint32_t id, std::uint32_t value) {
     return rc == 0;
 }
 
-bool IpfPdhEngine::InitPdhCounters() {
-    ClosePdhCounters();
-    PDH_HQUERY q = nullptr;
-    if (::PdhOpenQueryW(nullptr, 0, &q) != ERROR_SUCCESS) {
-        return false;
-    }
-    pdhQuery_.reset(q);
-
-    bool anyAdded = false;
-    for (std::size_t i = 0; i < pdhCounters_.size(); ++i) {
-        PDH_HCOUNTER c = nullptr;
-        if (::PdhAddEnglishCounterW(pdhQuery_.get(), kPdhCounterPaths[i], 0, &c) == ERROR_SUCCESS) {
-            pdhCounters_[i] = c;
-            anyAdded = true;
-        } else {
-            pdhCounters_[i] = nullptr;
-        }
-    }
-    if (!anyAdded) {
-        ClosePdhCounters();
-        return false;
-    }
-    ::PdhCollectQueryData(pdhQuery_.get());
-    pdhReady_ = true;
-    pdhFailCount_ = 0;
-    return true;
-}
-
-void IpfPdhEngine::ClosePdhCounters() {
-    if (pdhQuery_) {
-        for (PDH_HCOUNTER& c : pdhCounters_) {
-            if (c) {
-                ::PdhRemoveCounter(c);
-                c = nullptr;
-            }
-        }
-        pdhQuery_.reset();
-    }
-    pdhReady_ = false;
-}
-
-bool IpfPdhEngine::SamplePdhCounters(double& outCpuUtil, double& outGpuUtil) {
-    outCpuUtil = 0.0;
-    outGpuUtil = 0.0;
-    if (!pdhReady_ || !pdhQuery_) {
-        if (!InitPdhCounters()) {
-            return false;
-        }
-    }
-    if (::PdhCollectQueryData(pdhQuery_.get()) != ERROR_SUCCESS) {
-        ++pdhFailCount_;
-        if (pdhFailCount_ >= 5u) {
-            log::Write(log::Level::Warn, L"pdh", L"5 consecutive PDH failures; reinitializing counters");
-            ClosePdhCounters();
-            pdhFailCount_ = 0;
-        }
-        return false;
-    }
-    pdhFailCount_ = 0;
-
-    if (pdhCounters_[0]) {
-        PDH_FMT_COUNTERVALUE cv{};
-        if (::PdhGetFormattedCounterValue(pdhCounters_[0], PDH_FMT_DOUBLE, nullptr, &cv) == ERROR_SUCCESS &&
-            (cv.CStatus == PDH_CSTATUS_VALID_DATA || cv.CStatus == PDH_CSTATUS_NEW_DATA)) {
-            outCpuUtil = cv.doubleValue;
-        }
-    }
-    if (pdhCounters_[3]) {
-        DWORD bufBytes = 0;
-        DWORD itemCount = 0;
-        const PDH_STATUS st = ::PdhGetFormattedCounterArrayW(
-            pdhCounters_[3], PDH_FMT_DOUBLE, &bufBytes, &itemCount, nullptr);
-        if (st == PDH_MORE_DATA && bufBytes > 0) {
-            std::vector<BYTE> buf(bufBytes);
-            auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data());
-            if (::PdhGetFormattedCounterArrayW(
-                    pdhCounters_[3], PDH_FMT_DOUBLE, &bufBytes, &itemCount, items) == ERROR_SUCCESS) {
-                double maxGpu = 0.0;
-                for (DWORD i = 0; i < itemCount; ++i) {
-                    if (items[i].FmtValue.doubleValue > maxGpu) {
-                        maxGpu = items[i].FmtValue.doubleValue;
-                    }
-                }
-                outGpuUtil = maxGpu;
-            }
-        }
-    }
-    return true;
-}
-
 bool IpfPdhEngine::Start(const policy::PolicyConfig& cfg) {
     Stop();
     cfg_ = cfg;
@@ -282,15 +154,11 @@ bool IpfPdhEngine::Start(const policy::PolicyConfig& cfg) {
 
     started_.store(true, std::memory_order_release);
     ipfThread_ = std::jthread([this](std::stop_token st) { IpfProcessThread(st); });
-    if (cfg_.initMlScenario) {
-        mlThread_ = std::jthread([this](std::stop_token st) { MlScenarioWorkerThread(st); });
-    }
     return true;
 }
 
 void IpfPdhEngine::Stop() {
     if (!started_.exchange(false, std::memory_order_acq_rel)) {
-        ClosePdhCounters();
         DisconnectAndUnloadIpf();
         stopEvent_.reset();
         ipfWakeEvent_.reset();
@@ -300,14 +168,9 @@ void IpfPdhEngine::Stop() {
         ::SetEvent(stopEvent_.get());
     }
     ipfThread_.request_stop();
-    mlThread_.request_stop();
     if (ipfThread_.joinable()) {
         ipfThread_.join();
     }
-    if (mlThread_.joinable()) {
-        mlThread_.join();
-    }
-    ClosePdhCounters();
     DisconnectAndUnloadIpf();
     stopEvent_.reset();
     ipfWakeEvent_.reset();
@@ -326,16 +189,6 @@ void IpfPdhEngine::PostOemVar(std::uint32_t id, std::uint32_t value) {
         case 0x13u: pending13_ = {true, value}; break;
         default:    return;
         }
-    }
-    if (ipfWakeEvent_) {
-        ::SetEvent(ipfWakeEvent_.get());
-    }
-}
-
-void IpfPdhEngine::RequestTelemetryRefresh() {
-    {
-        std::lock_guard<std::mutex> lock(pendingMutex_);
-        telemetryDirty_ = true;
     }
     if (ipfWakeEvent_) {
         ::SetEvent(ipfWakeEvent_.get());
@@ -381,11 +234,6 @@ bool IpfPdhEngine::UpdatePowerLimitNoTau(std::int32_t pl1W, std::int32_t pl2W) {
     return false;
 }
 
-IpfTelemetrySnapshot IpfPdhEngine::GetSnapshot() const {
-    std::lock_guard<std::mutex> lock(snapMutex_);
-    return snapshot_;
-}
-
 void IpfPdhEngine::IpfProcessThread(std::stop_token st) {
     HANDLE waits[2] = {ipfWakeEvent_.get(), stopEvent_.get()};
     while (!st.stop_requested()) {
@@ -398,18 +246,15 @@ void IpfPdhEngine::IpfProcessThread(std::stop_token st) {
         }
 
         std::array<std::pair<std::uint32_t, PendingOem>, 7> batch{};
-        bool doTelemetry = false;
         {
             std::lock_guard<std::mutex> lock(pendingMutex_);
-            batch[0] = {1u, pending1_};   pending1_.dirty = false;
-            batch[1] = {2u, pending2_};   pending2_.dirty = false;
-            batch[2] = {3u, pending3_};   pending3_.dirty = false;
-            batch[3] = {5u, pending5_};   pending5_.dirty = false;
+            batch[0] = {1u, pending1_};     pending1_.dirty = false;
+            batch[1] = {2u, pending2_};     pending2_.dirty = false;
+            batch[2] = {3u, pending3_};     pending3_.dirty = false;
+            batch[3] = {5u, pending5_};     pending5_.dirty = false;
             batch[4] = {0x11u, pending11_}; pending11_.dirty = false;
             batch[5] = {0x12u, pending12_}; pending12_.dirty = false;
             batch[6] = {0x13u, pending13_}; pending13_.dirty = false;
-            doTelemetry = telemetryDirty_;
-            telemetryDirty_ = false;
         }
 
         for (const auto& [id, p] : batch) {
@@ -417,65 +262,6 @@ void IpfPdhEngine::IpfProcessThread(std::stop_token st) {
                 SendOemVarWithRetry(id, p.value);
             }
         }
-
-        if (doTelemetry && LoadAndConnectIpf()) {
-            std::uint32_t pwr = 0;
-            std::uint32_t tempDk = 0;
-            std::uint32_t pl[3]{};
-            {
-                std::lock_guard<std::mutex> lock(ipfMutex_);
-                if (fnGetSysPower_) {
-                    pwr = fnGetSysPower_();
-                }
-                if (fnGetCpuTemp_) {
-                    tempDk = fnGetCpuTemp_();
-                }
-                if (fnGetDefaultPlx_) {
-                    fnGetDefaultPlx_(pl);
-                }
-            }
-            const double tempC = tempDk > 0 ? (static_cast<double>(tempDk / 10u) - 273.15) : 0.0;
-            std::lock_guard<std::mutex> slock(snapMutex_);
-            snapshot_.systemPowerMw = pwr;
-            snapshot_.cpuTempDeciKelvin = tempDk;
-            snapshot_.cpuTempCelsius = tempC;
-            if (pl[0] != 0u || pl[1] != 0u || pl[2] != 0u) {
-                snapshot_.baselinePl[0] = pl[0];
-                snapshot_.baselinePl[1] = pl[1];
-                snapshot_.baselinePl[2] = pl[2];
-            }
-        }
-    }
-}
-
-void IpfPdhEngine::MlScenarioWorkerThread(std::stop_token st) {
-    InitPdhCounters();
-
-    // First sample waits slightly to mirror boot delay reset without blocking shutdown.
-    DWORD intervalMs = 1000u;
-    bool firstTick = true;
-    std::array<double, 5> cpuRing{};
-    std::size_t cpuIdx = 0;
-
-    while (!st.stop_requested()) {
-        const DWORD waitMs = firstTick ? 2000u : intervalMs;
-        if (::WaitForSingleObject(stopEvent_.get(), waitMs) == WAIT_OBJECT_0 || st.stop_requested()) {
-            break;
-        }
-        firstTick = false;
-
-        double cpuUtil = 0.0;
-        double gpuUtil = 0.0;
-        if (!SamplePdhCounters(cpuUtil, gpuUtil)) {
-            continue;
-        }
-
-        cpuRing[cpuIdx % cpuRing.size()] = cpuUtil;
-        ++cpuIdx;
-
-        std::lock_guard<std::mutex> slock(snapMutex_);
-        snapshot_.cpuUtilityPct = cpuUtil;
-        snapshot_.gpuMaxUtilPct = gpuUtil;
     }
 }
 

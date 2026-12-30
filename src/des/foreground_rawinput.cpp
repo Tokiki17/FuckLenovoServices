@@ -8,8 +8,6 @@ namespace des {
 namespace {
 
 constexpr wchar_t kRawInputClassName[] = L"ThinkBookDES.RawInput";
-constexpr DWORD kWatchdogIntervalMs = 20000u;
-constexpr DWORD kInputActivityCooldownMs = 150u;
 
 const std::set<std::wstring>& IgnoreAppSet() {
     static const std::set<std::wstring> kIgnored = {
@@ -27,6 +25,9 @@ const std::set<std::wstring>& IgnoreAppSet() {
 }
 
 bool ReadRegDword(HKEY key, const wchar_t* name, std::uint32_t& out) noexcept {
+    if (!key) {
+        return false;
+    }
     DWORD value = 0;
     DWORD type = 0;
     DWORD size = sizeof(value);
@@ -37,6 +38,14 @@ bool ReadRegDword(HKEY key, const wchar_t* name, std::uint32_t& out) noexcept {
     }
     out = value;
     return true;
+}
+
+bool ReadRegDwordFallback(HKEY primary, HKEY secondary, const wchar_t* name,
+                          std::uint32_t& out) noexcept {
+    if (ReadRegDword(primary, name, out)) {
+        return true;
+    }
+    return ReadRegDword(secondary, name, out);
 }
 
 void LoadAppRulesFromKey(HKEY key, std::map<std::wstring, std::uint64_t>& outRules) {
@@ -115,46 +124,55 @@ std::atomic<ForegroundRawInputController*> ForegroundRawInputController::s_activ
 
 DesConfig LoadDesConfigReadOnly() {
     DesConfig cfg{};
-    UniqueRegKey key;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kParamsRegPath, 0, KEY_READ, key.put()) !=
-        ERROR_SUCCESS) {
+    UniqueRegKey params;
+    UniqueRegKey perf;
+    UniqueRegKey slider;
+    (void)RegOpenKeyExW(HKEY_LOCAL_MACHINE, kParamsRegPath, 0, KEY_READ, params.put());
+    (void)RegOpenKeyExW(HKEY_LOCAL_MACHINE, kPerfRegPath, 0, KEY_READ, perf.put());
+    (void)RegOpenKeyExW(HKEY_LOCAL_MACHINE, kPowerSliderRegPath, 0, KEY_READ, slider.put());
+    if (!params && !perf && !slider) {
         return cfg;
     }
 
     std::uint32_t tmp = 0;
-    if (ReadRegDword(key.get(), L"Policy_DynamicPLxLOG", tmp)) {
+    if (ReadRegDwordFallback(params.get(), slider.get(), L"Policy_DynamicPLxLOG", tmp)) {
         cfg.dynamic_plx_log = (tmp == 1u);
     }
 
-    if (ReadRegDword(key.get(), L"Policy_Dytctest", tmp)) {
+    if (ReadRegDwordFallback(params.get(), slider.get(), L"Policy_Dytctest", tmp)) {
         cfg.dispatcher_func = tmp;
-    } else if (ReadRegDword(key.get(), L"Policy_DispatcherFunc", tmp)) {
+    } else if (ReadRegDwordFallback(params.get(), slider.get(), L"Policy_DispatcherFunc", tmp)) {
         cfg.dispatcher_func = tmp;
     }
     cfg.input_hook_always_on = ((cfg.dispatcher_func & 0x00801000u) != 0u);
     cfg.dispatcher_bit22 = ((cfg.dispatcher_func & 0x00400000u) != 0u);
 
-    if (ReadRegDword(key.get(), L"Policy_BenchWA", tmp)) {
+    if (ReadRegDwordFallback(params.get(), slider.get(), L"Policy_BenchWA", tmp)) {
         cfg.bench_wa = tmp;
     }
-    if (ReadRegDword(key.get(), L"Policy_NamedPipe", tmp)) {
+    if (ReadRegDwordFallback(params.get(), slider.get(), L"Policy_NamedPipe", tmp)) {
         cfg.named_pipe_enabled = (tmp == 1u);
     }
-    if (ReadRegDword(key.get(), L"Policy_Send2ServOption", tmp)) {
+    if (ReadRegDwordFallback(params.get(), slider.get(), L"Policy_Send2ServOption", tmp)) {
         cfg.send_to_service_rpc = (tmp == 1u);
     }
-    if (ReadRegDword(key.get(), L"Policy_EnableSAGV", tmp)) {
+    if (ReadRegDwordFallback(params.get(), slider.get(), L"Policy_EnableSAGV", tmp)) {
         cfg.enable_sagv = (tmp == 1u);
     }
-    if (ReadRegDword(key.get(), L"Policy_LONGTurbo", tmp)) {
+    if (ReadRegDwordFallback(params.get(), slider.get(), L"Policy_LONGTurbo", tmp)) {
         cfg.long_turbo = tmp;
     }
-    if (ReadRegDword(key.get(), L"ITS_CurrentSetting", tmp)) {
+    if (ReadRegDwordFallback(slider.get(), params.get(), L"ITS_CurrentSetting", tmp)) {
         cfg.its_current_setting = tmp;
     }
 
     if ((cfg.bench_wa & 0x2u) != 0u) {
-        LoadAppRulesFromKey(key.get(), cfg.app_rules);
+        if (params) {
+            LoadAppRulesFromKey(params.get(), cfg.app_rules);
+        }
+        if (perf) {
+            LoadAppRulesFromKey(perf.get(), cfg.app_rules);
+        }
     }
     return cfg;
 }
@@ -183,7 +201,6 @@ ForegroundRawInputController::ForegroundRawInputController(const DesConfig& conf
       stop_event_(stopEvent),
       notify_cb_(std::move(notifyCallback)),
       fg_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
-      activity_event_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
       self_pid_(GetCurrentProcessId()) {
     const std::uint32_t mode = config_.its_current_setting;
     const bool initialEnable = (mode == 0u) || (config_.enable_sagv && mode == 3u) ||
@@ -199,7 +216,7 @@ bool ForegroundRawInputController::StartOnMessageThread(HINSTANCE instance) {
     if (started_) {
         return true;
     }
-    if (!fg_event_ || !activity_event_ || !stop_event_) {
+    if (!fg_event_ || !stop_event_) {
         return false;
     }
 
@@ -221,8 +238,6 @@ bool ForegroundRawInputController::StartOnMessageThread(HINSTANCE instance) {
     }
     msg_hwnd_.reset(hwnd);
 
-    raw_input_registered_ = RegisterRawInput(msg_hwnd_.get());
-
     s_active_instance_.store(this, std::memory_order_release);
     HWINEVENTHOOK hook =
         SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
@@ -230,15 +245,12 @@ bool ForegroundRawInputController::StartOnMessageThread(HINSTANCE instance) {
                         WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     if (!hook) {
         s_active_instance_.store(nullptr, std::memory_order_release);
-        UnregisterRawInput();
         msg_hwnd_.reset();
         return false;
     }
     win_event_hook_.reset(hook);
 
-    watchdog_thread_ = std::jthread([this]() { WatchdogThreadProc(); });
     fg_worker_thread_ = std::jthread([this]() { ForegroundWorkerProc(); });
-    activity_worker_thread_ = std::jthread([this]() { InputActivityWorkerProc(); });
 
     started_ = true;
     return true;
@@ -255,19 +267,8 @@ void ForegroundRawInputController::StopOnMessageThread() noexcept {
     ForegroundRawInputController* expected = this;
     s_active_instance_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
 
-    if (raw_input_registered_) {
-        UnregisterRawInput();
-        raw_input_registered_ = false;
-    }
-
-    if (activity_worker_thread_.joinable()) {
-        activity_worker_thread_.join();
-    }
     if (fg_worker_thread_.joinable()) {
         fg_worker_thread_.join();
-    }
-    if (watchdog_thread_.joinable()) {
-        watchdog_thread_.join();
     }
 
     if (msg_hwnd_) {
@@ -310,22 +311,12 @@ std::size_t ForegroundRawInputController::TrackedProcessCount() const {
 
 LRESULT CALLBACK ForegroundRawInputController::WndProc(HWND hwnd, UINT msg, WPARAM wParam,
                                                        LPARAM lParam) noexcept {
-    ForegroundRawInputController* self = nullptr;
     if (msg == WM_NCCREATE) {
         auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-        self = static_cast<ForegroundRawInputController*>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-    } else {
-        self = reinterpret_cast<ForegroundRawInputController*>(
-            GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
     }
 
     switch (msg) {
-        case WM_INPUT:
-            if (self) {
-                self->OnWmInput(lParam);
-            }
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
         case WM_CLOSE:
             DestroyWindow(hwnd);
             return 0;
@@ -350,37 +341,6 @@ void CALLBACK ForegroundRawInputController::WinEventProc(HWINEVENTHOOK /*hook*/,
     }
 }
 
-void ForegroundRawInputController::OnWmInput(LPARAM lParam) noexcept {
-    if (!config_.input_hook_always_on && !explorer_fg_.load(std::memory_order_relaxed)) {
-        return;
-    }
-
-    UINT size = 0;
-    auto hRaw = reinterpret_cast<HRAWINPUT>(lParam);
-    if (GetRawInputData(hRaw, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 ||
-        size == 0) {
-        return;
-    }
-    raw_input_buf_.resize(size);
-    if (GetRawInputData(hRaw, RID_INPUT, raw_input_buf_.data(), &size, sizeof(RAWINPUTHEADER)) !=
-        size) {
-        return;
-    }
-
-    const auto* raw = reinterpret_cast<const RAWINPUT*>(raw_input_buf_.data());
-    bool active = false;
-    if (raw->header.dwType == RIM_TYPEMOUSE) {
-        const USHORT flags = raw->data.mouse.usButtonFlags;
-        active = (flags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN)) != 0;
-    } else if (raw->header.dwType == RIM_TYPEKEYBOARD) {
-        active = (raw->data.keyboard.Flags & RI_KEY_BREAK) == 0 &&
-                 raw->data.keyboard.Message == WM_KEYDOWN;
-    }
-    if (active && activity_event_) {
-        SetEvent(activity_event_.get());
-    }
-}
-
 void ForegroundRawInputController::HandleWinEvent(HWND hwnd, LONG idObject, LONG idChild) noexcept {
     {
         std::lock_guard<std::mutex> lock(pending_mutex_);
@@ -393,51 +353,9 @@ void ForegroundRawInputController::HandleWinEvent(HWND hwnd, LONG idObject, LONG
     }
 }
 
-bool ForegroundRawInputController::RegisterRawInput(HWND target) const noexcept {
-    RAWINPUTDEVICE rids[2]{};
-    rids[0].usUsagePage = 0x01;
-    rids[0].usUsage = 0x02;
-    rids[0].dwFlags = RIDEV_INPUTSINK;
-    rids[0].hwndTarget = target;
-
-    rids[1].usUsagePage = 0x01;
-    rids[1].usUsage = 0x06;
-    rids[1].dwFlags = RIDEV_INPUTSINK;
-    rids[1].hwndTarget = target;
-    return RegisterRawInputDevices(rids, 2, sizeof(RAWINPUTDEVICE)) != FALSE;
-}
-
-void ForegroundRawInputController::UnregisterRawInput() const noexcept {
-    RAWINPUTDEVICE rids[2]{};
-    rids[0].usUsagePage = 0x01;
-    rids[0].usUsage = 0x02;
-    rids[0].dwFlags = RIDEV_REMOVE;
-    rids[0].hwndTarget = nullptr;
-
-    rids[1].usUsagePage = 0x01;
-    rids[1].usUsage = 0x06;
-    rids[1].dwFlags = RIDEV_REMOVE;
-    rids[1].hwndTarget = nullptr;
-    RegisterRawInputDevices(rids, 2, sizeof(RAWINPUTDEVICE));
-}
-
-bool ForegroundRawInputController::WaitStoppableMs(HANDLE stopEvent, DWORD ms) noexcept {
-    if (!stopEvent) {
-        return false;
-    }
-    return WaitForSingleObject(stopEvent, ms) == WAIT_OBJECT_0;
-}
-
-void ForegroundRawInputController::WatchdogThreadProc() {
-    for (;;) {
-        const DWORD wr = WaitForSingleObject(stop_event_, kWatchdogIntervalMs);
-        if (wr == WAIT_OBJECT_0) {
-            break;
-        }
-        if (wr == WAIT_TIMEOUT && fg_hook_enabled_.load(std::memory_order_acquire) && fg_event_) {
-            SetEvent(fg_event_.get());
-        }
-    }
+DWORD ForegroundRawInputController::WaitForStopOrNewFgEvent(DWORD timeoutMs) const noexcept {
+    HANDLE waits[2] = {stop_event_, fg_event_.get()};
+    return WaitForMultipleObjects(2, waits, FALSE, timeoutMs);
 }
 
 void ForegroundRawInputController::ForegroundWorkerProc() {
@@ -462,25 +380,6 @@ void ForegroundRawInputController::ForegroundWorkerProc() {
                 break;
             }
             RunForegroundEvaluation(hwnd, idObject, idChild);
-        }
-    }
-}
-
-void ForegroundRawInputController::InputActivityWorkerProc() {
-    HANDLE waits[2] = {activity_event_.get(), stop_event_};
-    for (;;) {
-        const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-        if (wr == WAIT_OBJECT_0 + 1 || wr == WAIT_FAILED) {
-            break;
-        }
-        if (wr == WAIT_OBJECT_0) {
-            if (fg_hook_enabled_.load(std::memory_order_acquire) && notify_cb_) {
-                notify_cb_(kCtrlInputActivity, 0u, nullptr);
-            }
-            ResetEvent(activity_event_.get());
-            if (WaitStoppableMs(stop_event_, kInputActivityCooldownMs)) {
-                break;
-            }
         }
     }
 }
@@ -540,8 +439,11 @@ std::wstring ForegroundRawInputController::ResolveUwpChildAppName(HWND fgHwnd,
 
 void ForegroundRawInputController::TryWriteEppTurbo(std::uint32_t val) const noexcept {
     UniqueRegKey key;
-    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kParamsRegPath, 0, KEY_SET_VALUE, key.put()) !=
-        ERROR_SUCCESS) {
+    LSTATUS st = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kParamsRegPath, 0, KEY_SET_VALUE, key.put());
+    if (st == ERROR_FILE_NOT_FOUND || st == ERROR_PATH_NOT_FOUND) {
+        st = RegOpenKeyExW(HKEY_LOCAL_MACHINE, kPowerSliderRegPath, 0, KEY_SET_VALUE, key.put());
+    }
+    if (st != ERROR_SUCCESS) {
         return;
     }
     RegSetValueExW(key.get(), L"Policy_EPPTurbo", 0, REG_DWORD,
@@ -615,9 +517,8 @@ void ForegroundRawInputController::RunForegroundEvaluation(HWND eventHwnd, LONG 
     const std::uint32_t fgPid = fgPidRaw;
     std::uint32_t eventPid = eventPidRaw;
     const bool forceFlag = force_eval_.load(std::memory_order_acquire);
-    const bool uwpRetry = uwp_retry_flag_.load(std::memory_order_acquire);
 
-    if (!forceFlag && !uwpRetry) {
+    if (!forceFlag) {
         const bool pidChanged = (fgPid != prev_fg_pid_) || (eventPid != prev_event_pid_);
         if (!pidChanged || eventPid == self_pid_ || idObject == -9 || idObject == -8 ||
             idChild != 0) {
@@ -627,7 +528,6 @@ void ForegroundRawInputController::RunForegroundEvaluation(HWND eventHwnd, LONG 
 
     prev_fg_pid_ = fgPid;
     prev_event_pid_ = eventPid;
-    explorer_fg_.store(false, std::memory_order_release);
 
     if (forceFlag) {
         eventPid = fgPid;
@@ -641,25 +541,23 @@ void ForegroundRawInputController::RunForegroundEvaluation(HWND eventHwnd, LONG 
         const std::wstring& fgName = fgInfo.name_lower_no_ext;
 
         if (evName.compare(0, 9, L"cinebench") == 0) {
-            // Proceed immediately with eventPid without 1s delay.
+            // Proceed immediately with eventPid.
         } else if (evName.compare(0, 6, L"qqlive") == 0 || fgName.compare(0, 6, L"qqlive") == 0) {
             const LONG_PTR style = fgHwnd ? GetWindowLongPtrW(fgHwnd, GWL_STYLE) : 0;
             if ((style & (WS_CAPTION | WS_MAXIMIZEBOX)) == 0) {
                 return;
             }
-            if (WaitStoppableMs(stop_event_, 1000u)) {
-                return;
+            if (fgPid != 0u && fgPid != self_pid_) {
+                eventPid = fgPid;
             }
-            fgHwnd = GetForegroundWindow();
-            DWORD refreshedPid = 0;
-            if (fgHwnd) {
-                GetWindowThreadProcessId(fgHwnd, &refreshedPid);
-            }
-            eventPid = refreshedPid;
+        } else if (fgPid != 0u && fgPid != self_pid_) {
+            // Zero-delay switch to live foreground window without blocking 1000 ms.
+            eventPid = fgPid;
         } else if (evName.empty() && prev_event_pid_ == eventPid) {
             return;
         } else {
-            if (WaitStoppableMs(stop_event_, 1000u)) {
+            const DWORD wr = WaitForStopOrNewFgEvent(60u);
+            if (wr == WAIT_OBJECT_0 || wr == WAIT_OBJECT_0 + 1) {
                 return;
             }
             fgHwnd = GetForegroundWindow();
@@ -672,9 +570,7 @@ void ForegroundRawInputController::RunForegroundEvaluation(HWND eventHwnd, LONG 
     }
 
     const bool hadForce = force_eval_.exchange(false, std::memory_order_acq_rel);
-    const bool hadUwpRetry = uwp_retry_flag_.exchange(false, std::memory_order_acq_rel);
-    const bool hadForceOrRetry = hadForce || hadUwpRetry;
-    if (!hadForceOrRetry && last_processed_pid_ == eventPid) {
+    if (!hadForce && last_processed_pid_ == eventPid) {
         return;
     }
 
@@ -690,21 +586,36 @@ void ForegroundRawInputController::RunForegroundEvaluation(HWND eventHwnd, LONG 
         return;
     }
 
-    if (appName == L"explorer") {
-        explorer_fg_.store(true, std::memory_order_release);
-    } else if (appName == L"applicationframehost") {
-        if (WaitStoppableMs(stop_event_, 100u)) {
-            return;
-        }
-        if (last_processed_pid_ == eventPid && WaitStoppableMs(stop_event_, 1000u)) {
-            return;
-        }
+    if (appName == L"applicationframehost") {
+        // Warm UWP switch resolves immediately; cold launch retries with interruptible waits.
         if (fgHwnd) {
             appName = ResolveUwpChildAppName(fgHwnd, eventPid);
         }
         if (appName == L"applicationframehost") {
-            uwp_retry_flag_.store(true, std::memory_order_release);
-            return;
+            const DWORD kDelays[2] = {80u, 220u};
+            for (DWORD delayMs : kDelays) {
+                const DWORD wr = WaitForStopOrNewFgEvent(delayMs);
+                if (wr == WAIT_OBJECT_0 || wr == WAIT_OBJECT_0 + 1) {
+                    return;
+                }
+                fgHwnd = GetForegroundWindow();
+                DWORD curPid = 0;
+                if (fgHwnd) {
+                    GetWindowThreadProcessId(fgHwnd, &curPid);
+                }
+                if (curPid != eventPid) {
+                    return;
+                }
+                if (fgHwnd) {
+                    appName = ResolveUwpChildAppName(fgHwnd, eventPid);
+                }
+                if (appName != L"applicationframehost") {
+                    break;
+                }
+            }
+            if (appName == L"applicationframehost") {
+                return;
+            }
         }
     }
 
@@ -751,10 +662,6 @@ void ForegroundRawInputController::RunForegroundEvaluation(HWND eventHwnd, LONG 
                 return;
             }
             current_nibble_ = 0u;
-            if (uwp_retry_flag_.load(std::memory_order_acquire) && previousPid == eventPid &&
-                appName == L"applicationframehost") {
-                return;
-            }
             if (!ignored) {
                 RollbackPriorityIfNeeded(previousPid);
                 SendForegroundPayload(kCtrlFgUnmatched, eventPid, appName, 0u);

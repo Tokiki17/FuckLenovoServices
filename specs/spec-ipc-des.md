@@ -41,7 +41,7 @@
 
 No Lenovo Vantage binary in the scanned directories references any of the four endpoints. Note that `AiPerfSvc` may reside outside those scanned directories if installed elsewhere.
 
-**Live snapshot cross-check (`logs/phase1c_pipes.json`):** Only `Lenovo.DispatcherSE.EndPoint_77320edf` and `Lenovo.ProcessManager.EndPoint_576a0c` were present in that snapshot (alongside unrelated `com.lenovo.smartsense.*` pipes); `041978ea` was absent at capture time.
+**Live snapshot cross-check (`historical` local capture `logs/phase1c_pipes.json`, gitignored):** Only `Lenovo.DispatcherSE.EndPoint_77320edf` and `Lenovo.ProcessManager.EndPoint_576a0c` were present in that snapshot (alongside unrelated `com.lenovo.smartsense.*` pipes); `041978ea` was absent at capture time.
 
 ### 1.2 Shared Raw Named Pipe Creation (`NamedPipeBase::PipeConnect`, `0x14004D850`)
 
@@ -120,6 +120,7 @@ Called on both `041978ea` and `77320edf` immediately after `PipeConnect` succeed
   - `RpcServerRegisterAuthInfoW(NULL, /*AuthnSvc=*/10 /*RPC_C_AUTHN_WINNT*/, NULL, NULL)` (`0x140099208`).
   - `RpcServerListen(1, 1, 0)` (`0x14009923B`); treats `RPC_S_ALREADY_LISTENING (0x6B1)` as success.
 - **Security callback (`0x140099300`):** Calls `RpcBindingInqAuthClientW(clientBinding, &privs, NULL, &authnLevel, &authnSvc, NULL)`. Requires `authnLevel == 6` (`RPC_C_AUTHN_LEVEL_PKT_PRIVACY`) **AND** `authnSvc == 10` (`RPC_C_AUTHN_WINNT`); otherwise returns `5` (`RPC_S_ACCESS_DENIED`). **Does not check client exe path or Authenticode signature.**
+- **Clean-room ordering (`active`, `src/service/pipe_rpc_servers.cpp`):** Calls `RpcServerRegisterAuthInfoW(nullptr, RPC_C_AUTHN_WINNT, nullptr, nullptr)` **before** `RpcServerRegisterIf3` (`MaxRpcSize = 4096`) to eliminate startup authentication races.
 - **Teardown (`0x1400993D0`):** `RpcMgmtStopServerListening(NULL)` -> `RpcServerUnregisterIf(IfSpec, NULL, 0)` -> `RpcEpUnregister(IfSpec, bindingVec, NULL)` -> `RpcBindingVectorFree(&bindingVec)`.
 
 ---
@@ -316,7 +317,7 @@ All exports use the standard Windows x64 calling convention (`rcx, rdx, r8, r9`,
 ### 4.1 `LNV_DES.exe` Startup and Handle Leaks
 
 - Single-instance mutex: `L"LenovoPPM.Mutex_123edc"` (`0x1400121C7`); exits `-1` on `ERROR_ALREADY_EXISTS (0xB7)`.
-- **Live leak confirmation (`logs/phase1c_lnvdes_t0.json`):** `GetParentProcessId` (`0x140008ED0`) calls `OpenProcess(0x1FFFFF, FALSE, pid)` twice (once for logging, once for validation) and leaks both handles on itself. `IsTrustService` (`0x14000A320`) calls `OpenProcess(0x400, FALSE, parentPid)` and `OpenProcess(0x400, FALSE, selfPid)` and leaks both handles. In the live snapshot, `LNV_DES.exe` (running as `DEL2D54.tmp`, PID `10624`) held:
+- **Live leak confirmation (`historical` local capture `logs/phase1c_lnvdes_t0.json`, gitignored):** `GetParentProcessId` (`0x140008ED0`) calls `OpenProcess(0x1FFFFF, FALSE, pid)` twice (once for logging, once for validation) and leaks both handles on itself. `IsTrustService` (`0x14000A320`) calls `OpenProcess(0x400, FALSE, parentPid)` and `OpenProcess(0x400, FALSE, selfPid)` and leaks both handles. In the live snapshot, `LNV_DES.exe` (running as `DEL2D54.tmp`, PID `10624`) held:
   - 1 leaked handle (`0x1400`) pinning zombie `LNVDispatcherService.exe` (PID `5904`, exit code `0xC0000409` / `3221226505`).
   - 3 leaked handles (`0x1FFFFF`) pointing to itself.
 - `LNVDispatcherService.exe` `MainEntry` (`0x140092790`) computes `<svc_dir>\LNV_DES.exe` into `0x1401CDA08` and executes `%systemroot%\System32\taskkill.exe /F /T /IM LNV_DES.exe` via `system()` before `StartServiceCtrlDispatcherW`.
@@ -351,11 +352,10 @@ All 7 call sites of `LaunchLenovoPPM` (`0x14007C2F0`):
 
 ## 5. Clean C++20 Reimplementation Design Notes
 
-1. **Resident Certificate Validator (eliminate `LoadLibrary`/`FreeLibrary` thrashing):**
-   - Load `Lenovo.CertificateValidation.Native.dll` once at service startup behind a `std::once_flag` or RAII holder (`HMODULE` released only at shutdown).
-   - Verify its PE Authenticode-stripped SHA-256 **once** before loading (or verify WHQL signature via `WinVerifyTrust` directly with `WTD_CACHE_ONLY_URL_RETRIEVAL` to avoid depending on a pinned DLL hash across driver updates).
-   - Resolve `ValidateAssembly` and `IsCatalogSigned` once; do **not** call `AddValidThumbPrints` concurrently (or protect all calls with `std::shared_mutex`).
-   - Cache verified client identities keyed by `(pid, creation_time, canonical_path_lower, file_size, last_write_time)` rather than re-hashing on every reconnect.
+1. **Resident Certificate Validator (`active`, `src/service/cert_validator.cpp`):**
+   - Loads `Lenovo.CertificateValidation.Native.dll` once behind a mutex and keeps `HMODULE` resident until shutdown (zero `LoadLibrary`/`FreeLibrary` thrashing).
+   - Under a `FILE_SHARE_READ` handle lock, verifies the known v3.2.0.40 Authenticode-stripped PE SHA-256 (`B183ABAD...`) or full-file SHA-256 (`FD3C3D93...`), and uses `VerifyAuthenticodeTrustedLenovoOrWhql` (`WinVerifyTrust` with `WTD_CACHE_ONLY_URL_RETRIEVAL`, allowing only Lenovo or `Microsoft Windows Hardware Compatibility Publisher`) as a cross-version `fallback` for newer `DriverStore` packages.
+   - `77320edf` (`AiPerfSvc`) calls `ValidateSignedPipeClient` (`ValidateAssembly` + 5-tuple LRU cache keyed by `(pid, creation_time, canonical_path_lower, file_size, last_write_time)`). `041978ea` (`ThinkBookDES.exe`) calls `ValidateCompanionPipeClient` against the launch record registered by `DesLauncher`.
 2. **Eliminate Overlapped Stack UAF and Cancellation Races:**
    - Never pass a stack-allocated `OVERLAPPED` to `ConnectNamedPipe`, `ReadFile`, or `WriteFile` unless the function guarantees `CancelIoEx(hPipe, &ov)` followed by `GetOverlappedResult(hPipe, &ov, &transferred, TRUE)` completes before returning.
    - Store `OVERLAPPED` and its I/O buffer together in a dedicated member or heap-allocated operation struct that outlives the pending IRP. Wait on `{ov.hEvent, stopEvent}` via `WaitForMultipleObjects`; on `stopEvent` or timeout, call `CancelIoEx(hPipe, &ov)` and drain with `GetOverlappedResult(..., TRUE)` before reusing the struct or closing `hPipe`.
@@ -365,7 +365,9 @@ All 7 call sites of `LaunchLenovoPPM` (`0x14007C2F0`):
    - Fix `PipeConnect`'s `ConnectNamedPipe` bugs: handle synchronous `TRUE` return as connected, handle `ERROR_PIPE_CONNECTED` as connected, and always close `hToken` and free `LocalAlloc` buffers on every exit path.
    - Fix `CreateFileW` client check to compare against `INVALID_HANDLE_VALUE`, not `nullptr`.
    - Enforce `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS` and explicit SDDL (`D:(A;;GRGW;;;SY)` for `041978ea`; `D:(A;;GRGW;;;S-1-2-1)(A;;GA;;;BA)` for `576a0c`). Set `RpcServerRegisterIf3` `MaxRpcSize` to at least `4096` bytes so `0x88`-byte payloads are strictly within bounds.
-4. **Clean `LNV_DES.exe` Supervision:**
-   - Close `pi.hThread` immediately after `CreateProcessAsUserW`, always call `DestroyEnvironmentBlock(pEnv)` on both success and failure, and properly propagate `CreateProcessAsUserW` error codes.
-   - Keep `pi.hProcess` in a RAII handle, wait on it (or `RegisterWaitForSingleObject`) instead of leaking handles or relying on `taskkill.exe /F /T /IM`.
-   - If hosting the stock `LNV_DES.exe`, place the replacement executable at `<LNV_DES_dir>\LNVDispatcherService.exe` so `IsTrustService` succeeds without modifying `LNV_DES.exe`.
+4. **Companion Supervision (`active`, `src/service/des_launcher.cpp`):**
+   - Hosting stock `LNV_DES.exe` via `<LNV_DES_dir>\LNVDispatcherService.exe` is `historical` (Phase 1 patch only).
+   - `active` Phase 2 spawns clean-room `ThinkBookDES.exe` (`/SUBSYSTEM:WINDOWS`) under a `FILE_SHARE_READ` lock into `WinSta0\Default` with `CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED` and `SW_HIDE`.
+   - Calls `CertValidator::RegisterCompanionLaunch(pid, creationTime, path, fileId)` **before** `ResumeThread` so an immediate `041978ea` connect never races registration, closes `pi.hThread` immediately, frees `pEnv` via RAII on all paths, and stops the companion cleanly via opcode `0x0001` before bounded wait on logoff or service shutdown.
+   - Bidirectional event-driven supervision (`active`, `src/service/des_launcher.cpp`, `src/des/des_main.cpp`): `DesLauncher` registers `RegisterWaitForSingleObject(..., WT_EXECUTEONLYONCE)` on the owned companion process handle (unregistering with `INVALID_HANDLE_VALUE` outside `mutex_`, and `nullptr` from inside the callback) to auto-respawn unexpected exits in the same active console session after a 500 ms debounce (rate-limited to suppress respawn after 3 unexpected exits within 60 s). `ThinkBookDES.exe` monitors its verified parent `SYNCHRONIZE` handle via `RegisterWaitForSingleObject` and exits immediately if the service terminates, eliminating orphaned mutex deadlocks.
+   - Primary `041978ea` pipe sends (`active`, `src/service/pipe_rpc_servers.cpp`) frame requests in a fixed 64-byte stack buffer and reuse a persistent `writeEvent_` under `writeMutex_` (zero per-call heap or kernel Event churn).

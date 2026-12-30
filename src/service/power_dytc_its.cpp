@@ -122,7 +122,22 @@ bool PowerDytcIts::Start(const policy::PolicyConfig& cfg,
 
     ecoThread_ = std::jthread([this](std::stop_token st) { EcoWorkerThread(st); });
     asyncModeThread_ = std::jthread([this](std::stop_token st) { AsyncSetModeWatchThread(st); });
-    oobeThread_ = std::jthread([this](std::stop_token st) { OobeWatchThread(st); });
+
+    // Only spawn OobeWatchThread when OOBE is actually in progress.
+    bool needOobeWatch = false;
+    {
+        UniqueRegKey oobeKey;
+        if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, policy::kRegOobe, 0, KEY_READ, oobeKey.put()) == ERROR_SUCCESS) {
+            std::uint32_t status = 0;
+            if (QueryRegDwordLocal(oobeKey.get(), L"DefaultAccountAction", status)) {
+                needOobeWatch = (status != 0u && status != 2u);
+            }
+        }
+    }
+    oobeActive_.store(needOobeWatch, std::memory_order_relaxed);
+    if (needOobeWatch) {
+        oobeThread_ = std::jthread([this](std::stop_token st) { OobeWatchThread(st); });
+    }
     return true;
 }
 
@@ -380,7 +395,7 @@ void PowerDytcIts::OobeWatchThread(std::stop_token st) {
         return;
     }
 
-    auto evaluateOobe = [this, &key]() {
+    auto evaluateOobe = [this, &key]() -> bool {
         std::uint32_t status = 0;
         if (QueryRegDwordLocal(key.get(), L"DefaultAccountAction", status)) {
             const bool active = (status != 0u && status != 2u);
@@ -388,9 +403,13 @@ void PowerDytcIts::OobeWatchThread(std::stop_token st) {
             if (prev != active) {
                 log::Write(log::Level::Info, L"pwr", L"OOBE active=%d (DefaultAccountAction=%u)", active ? 1 : 0, status);
             }
+            return active;
         }
+        return false;
     };
-    evaluateOobe();
+    if (!evaluateOobe()) {
+        return;
+    }
 
     while (!st.stop_requested()) {
         const LSTATUS nst = ::RegNotifyChangeKeyValue(
@@ -406,7 +425,9 @@ void PowerDytcIts::OobeWatchThread(std::stop_token st) {
         if (wr != WAIT_OBJECT_0) {
             break;
         }
-        evaluateOobe();
+        if (!evaluateOobe()) {
+            break;
+        }
     }
 }
 

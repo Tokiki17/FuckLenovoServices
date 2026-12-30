@@ -30,7 +30,7 @@ $CppFiles = @(
 $CompileCmds = [System.Collections.Generic.List[string]]::new()
 $CompileCmds.Add("call `"$Vcvars`" >nul")
 $CompileCmds.Add("midl.exe /nologo /amd64 /out `"$ObjDir`" `"$IdlPath`"")
-$CompileCmds.Add("cl.exe /nologo /TC /W3 /O2 /DUNICODE /D_UNICODE /c `"$StubC`" /Fo`"$StubObj`"")
+$CompileCmds.Add("cl.exe /nologo /TC /W3 /O2 /Gy /Gw /DUNICODE /D_UNICODE /c `"$StubC`" /Fo`"$StubObj`"")
 
 $ObjList = [System.Collections.Generic.List[string]]::new()
 $ObjList.Add("`"$StubObj`"")
@@ -41,11 +41,11 @@ foreach ($cpp in $CppFiles) {
     $objPath = Join-Path $ObjDir $objName
     $ObjList.Add("`"$objPath`"")
     $CompileCmds.Add(
-        "cl.exe /nologo /std:c++20 /EHsc /O2 /W4 /WX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I`"$SrcDir`" /I`"$ObjDir`" /c `"$srcPath`" /Fo`"$objPath`""
+        "cl.exe /nologo /std:c++20 /EHsc /O2 /GL /Gy /Gw /W4 /WX /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I`"$SrcDir`" /I`"$ObjDir`" /c `"$srcPath`" /Fo`"$objPath`""
     )
 }
 
-$LinkLine = "link.exe /nologo /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup /OUT:`"$ExePath`" $($ObjList -join ' ') advapi32.lib kernel32.lib user32.lib rpcrt4.lib ole32.lib ntdll.lib"
+$LinkLine = "link.exe /nologo /LTCG /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup /OUT:`"$ExePath`" $($ObjList -join ' ') advapi32.lib kernel32.lib user32.lib rpcrt4.lib ole32.lib ntdll.lib"
 $CompileCmds.Add($LinkLine)
 
 $CmdBatch = $CompileCmds -join ' && '
