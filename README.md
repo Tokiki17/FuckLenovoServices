@@ -1,6 +1,6 @@
-# FuckLenovoServices
+# **FUCK LENOVO SERVICES**
 
-Clean-room C++20 replacement for Lenovo `LenovoProcessManagement` (`LNVDispatcherService.exe` v3.2.0.40) and its desktop companion (`LNV_DES.exe`), eliminating severe kernel handle leaks, zombie process accumulation, and runaway memory exhaustion on Windows 11 Lenovo laptops.
+**FixLenovoServices** — Clean-room C++20 replacement for Lenovo `LenovoProcessManagement` (`LNVDispatcherService.exe` v3.2.0.40) and its desktop companion (`LNV_DES.exe`), eliminating severe kernel handle leaks, zombie process accumulation, and runaway memory exhaustion on Windows 11 Lenovo laptops.
 
 [中文说明](#中文说明) | [English](#english)
 
@@ -55,7 +55,7 @@ Clean-room C++20 replacement for Lenovo `LenovoProcessManagement` (`LNVDispatche
 
 ### 一键安装、验证与恢复原厂
 
-1. 从 GitHub Releases 下载最新 `FuckLenovoServices-v*-win-x64.zip` 并解压到任意本地目录。
+1. 从 GitHub Releases 下载最新 `FixLenovoServices-v*-win-x64.zip` 并解压到任意本地目录。
 2. 双击运行 **`Install.bat`**（会自动请求管理员权限）：
    - 自动检查本机是否存在 `LenovoProcessManagement` 与 `LnvMSRIO`；
    - 安装前强制对双端运行 `--self-test --require-lenovo-host` 自检，失败则立即中止不改动系统；
@@ -104,10 +104,10 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Versi
 
 ## English
 
-**FuckLenovoServices** is a clean-room C++20 native replacement for Lenovo's `LenovoProcessManagement` (`LNVDispatcherService.exe` v3.2.0.40) and its desktop companion (`LNV_DES.exe`). It eliminates severe kernel handle leaks, zombie process pinning, and runaway memory exhaustion while preserving Fn+Q, Lenovo Vantage thermal/power sync, Modern ITS, Intel DTT/IPF hints, and per-app whitelist scheduling.
+**FixLenovoServices** is a clean-room C++20 native replacement for Lenovo's `LenovoProcessManagement` (`LNVDispatcherService.exe` v3.2.0.40) and its desktop companion (`LNV_DES.exe`). It eliminates severe kernel handle leaks, zombie process pinning, and runaway memory exhaustion while preserving Fn+Q, Lenovo Vantage thermal/power sync, Modern ITS, Intel DTT/IPF hints, and per-app whitelist scheduling.
 
 ### Quick Start
-1. Download `FuckLenovoServices-v*-win-x64.zip` from Releases and extract it.
+1. Download `FixLenovoServices-v*-win-x64.zip` from Releases and extract it.
 2. Double-click **`Install.bat`** (triggers UAC, runs `--self-test`, backs up factory settings, copies required signed runtime libraries from your own local `DriverStore` without modifying it, switches the service cleanly, and blocks Windows Update from silently overwriting the hardware ID).
 3. Run `verify.ps1` (optionally with `-RunStressTest`) to inspect handle counts, `\Objects\Processes`, service status, and log tail.
 4. Double-click **`Uninstall.bat`** anytime to restore the original factory service and clean up the Windows Update policy entries added by this installer.

@@ -7,7 +7,7 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-Write-Host "=== FuckLenovoServices Health Check ==="
+Write-Host "=== FixLenovoServices Health Check ==="
 
 $svc = Get-Service -Name "LenovoProcessManagement" -ErrorAction SilentlyContinue
 $flt = Get-Service -Name "LnvMSRIO" -ErrorAction SilentlyContinue

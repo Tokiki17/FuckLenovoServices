@@ -8,7 +8,7 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $distRoot = Join-Path $repoRoot "dist"
-$pkgName  = "FuckLenovoServices-$Version-win-x64"
+$pkgName  = "FixLenovoServices-$Version-win-x64"
 $stageDir = Join-Path $distRoot $pkgName
 $zipPath  = Join-Path $distRoot "$pkgName.zip"
 
@@ -36,7 +36,7 @@ foreach ($scriptName in @("install.ps1", "uninstall.ps1", "verify.ps1")) {
 
 Write-Host "`n=== [4/4] Staging & zipping clean redistributable package ==="
 if (Test-Path $distRoot) {
-    Get-ChildItem -Path $distRoot -Filter "LenovoDispatcherFix-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+    Get-ChildItem -Path $distRoot -Filter "LenovoDispatcherFix-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force; Get-ChildItem -Path $distRoot -Filter "FuckLenovoServices-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 }
 if (Test-Path $stageDir) { Remove-Item -Path $stageDir -Recurse -Force }
 if (Test-Path $zipPath)  { Remove-Item -Path $zipPath -Force }

@@ -205,7 +205,7 @@ function Detect-IdeaHardwareIds([string]$DriverStoreDir = "") {
 
 try {
     Write-Host "============================================================"
-    Write-Host "  FuckLenovoServices - 一键安装 / One-Click Installer"
+    Write-Host "  FixLenovoServices - 一键安装 / One-Click Installer"
     Write-Host "  Clean-room C++20 replacement for LenovoProcessManagement"
     Write-Host "============================================================"
 

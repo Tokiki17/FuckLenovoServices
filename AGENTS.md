@@ -2,7 +2,7 @@
 
 <!-- doc-sync: historical-dirs backups, logs, build, dist -->
 
-Guidance for coding agents working in this repository (`FuckLenovoServices`, clean-room C++20 replacement for Lenovo `LenovoProcessManagement` and `LNV_DES.exe`).
+Guidance for coding agents working in this repository (`FixLenovoServices`, clean-room C++20 replacement for Lenovo `LenovoProcessManagement` and `LNV_DES.exe`).
 
 ## Build, Self-Test, and Packaging
 

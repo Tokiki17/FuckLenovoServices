@@ -53,7 +53,7 @@ function Wait-ServiceState([string]$Name, [string]$Desired, [int]$TimeoutSeconds
 
 try {
     Write-Host "============================================================"
-    Write-Host "  FuckLenovoServices - 一键恢复原厂 / One-Click Uninstall"
+    Write-Host "  FixLenovoServices - 一键恢复原厂 / One-Click Uninstall"
     Write-Host "============================================================"
 
     $backupDir = Join-Path $InstallRoot "backups"
